@@ -27,16 +27,24 @@ A local, deterministic document-to-handwriting renderer that transforms **PDF**,
 - **Configurable header/footer cleanup:**
   - Remove recurring decorative running headers, footers, and divider rules using pattern matching while preserving page numbers (`Page N of M`, `1 / 10`, etc.) and checking for content overlaps before erasing anything.
 - **Built-in QA checks:**
-  - Verifies extracted-token completeness, missing glyphs, overflow, bounding-box overlap, image dimensions/DPI, and blank regions on every page.
+  - Verifies extracted-token completeness, missing glyphs, overflow, bounding-box overlap, blank bands, borderless white-knockout clipping, orphan `[k]` citations/reference gaps, text-vs-diagram path node consistency, and ink/whitespace density anomalies on every page.
+- **Opt-in rendering, vector export & batch features:**
+  - **2x diagram supersampling (`--supersample 2 --soft-clamp`)** with `LANCZOS` downsampling and pure-PIL soft luminance clamping for smoother diagonal edges and concentric rings
+  - **Physics-based & Stage-2 human-like realism (`--physics`, `--human-like`, `--margin-drift-mm`, `--lead-in-mm`)** with per-row baseline sag, bounded canonical cross-page fatigue (chunked `--resume` equivalent), per-block deterministic sub-seeds, organic margin drift & paragraph lead-in, punctuation/list-marker micro-variation (respecting `math_number_lock`), and directional pen-nib graph strokes synchronized across raster & SVG/PDF vector exports
+  - **Standalone vector diagram export (`--export-diagrams-svg`, `--export-diagrams-pdf`, `--diagram-grid`, `--diagram-node-indices`)** aligned to exact A4 page coordinates
+  - **Copy/tracing guide mode (`--ghost`, `--trace-opacity 0.45`)** for light blue-gray or translucent guides when manually tracing onto paper *(recommended print/copy range: `0.35–0.55`)*
+  - **Batch & preview workflow (`--dry-run`, `--preview-dpi 150`, `--resume`, `--grayscale-pdf`)** with exact deterministic per-page SHA-256 equivalence across chunked `--pages` runs and compact `--json` manifests *(note: `--resume` reuses valid cached page PNGs without re-rendering them, while always rebuilding the combined PDF according to the active `--grayscale-pdf` flag)*
 
 ---
 
 ## Tech Stack
 
 - **Language:** Python 3.11+
-- **Core Libraries:** PyMuPDF (`pymupdf`), Pillow, ReportLab, FontTools, PyYAML, `python-docx`
+- **Core Runtime Dependencies:** PyMuPDF (`pymupdf`), Pillow, ReportLab, FontTools, PyYAML *(pure-Python stdlib `.docx` parser requires zero external Word libraries at runtime)*
+- **Optional Dev / Example Dependencies (`pip install -e ".[dev]"`):** `pytest`, `numpy`, `python-docx` (for test fixtures and `examples/generate_samples.py`)
+- **Optional System Tool:** LibreOffice (`soffice`) only for legacy `.doc`, `.odt`, and `.rtf` inputs
 - **Bundled Fonts:** Architects Daughter, Caveat, Patrick Hand (SIL OFL 1.1)
-- **Testing & CI:** `pytest`, `numpy` (dev/tests only), GitHub Actions (Python 3.11 & 3.12)
+- **Testing & CI:** `pytest`, GitHub Actions (Python 3.11 & 3.12)
 
 ---
 
@@ -82,6 +90,23 @@ tulisin examples/sample_notes.md
 # Inline text or stdin
 tulisin --text "# Quick Note\n- Buy coffee\n- Review chapter 4" -o quick_note.pdf
 echo "# Hello from stdin" | tulisin - -o stdin_note.pdf
+
+# Opt-in 2x diagram supersampling + standalone SVG/PDF vector diagrams with coordinate grid
+tulisin render examples/sample_report.pdf --supersample 2 --soft-clamp \
+  --export-diagrams-svg --export-diagrams-pdf --diagram-grid --diagram-node-indices \
+  -o out/report_enhanced.pdf
+
+# Print/copy-friendly ghost tracing guide, physics realism & Stage-2 human-like mode
+tulisin render examples/sample_report.pdf --physics --ghost --trace-opacity 0.50 -o out/trace_guide.pdf
+tulisin render examples/sample_report.pdf --human-like --margin-drift-mm 1.2 --lead-in-mm 1.5 --supersample 2 --soft-clamp -o out/human_like.pdf
+
+# Fast preview, dry-run, chunked resume & compact lossless 8-bit grayscale PDF
+tulisin render examples/sample_report.pdf --dry-run --json
+tulisin render examples/sample_report.pdf --preview-dpi 150 -o out/preview.pdf
+tulisin render examples/sample_report.pdf --pages 1-2 --resume --grayscale-pdf -o out/compact.pdf
+
+# Compare all presets, opt-in modes & generate a 100% crop visual contact sheet
+python examples/compare_presets.py -o tulisin_output/preset_comparison
 ```
 
 Outputs are written to `./tulisin_output/<stem>/` (both `images/page_XX.png` at 300 DPI and `<stem>_handwritten.pdf`) unless `-o` specifies a directory or `.pdf` file path.
@@ -167,7 +192,7 @@ info = inspect_file("examples/sample_report.pdf")
 | `tulisin <file>` | Shorthand for `tulisin render <file> --pdf` |
 | `tulisin -` | Read Markdown/text from stdin and render PDF + PNGs |
 | `tulisin --text "..."` | Render inline Markdown/text string |
-| `tulisin render <file>` | Full options: `-o`, `--pages 1,3-5`, `--preset`, `--seed`, `--pdf/--no-pdf`, `--remove-headers`, `--remove-footers`, `--header-pattern`, `--footer-pattern`, `--no-page-numbers`, `--engine auto\|native\|libreoffice`, `--debug`, `--config`, `--json` |
+| `tulisin render <file>` | Full options: `-o`, `--pages 1,3-5`, `--preset`, `--seed`, `--pdf/--no-pdf`, `--remove-headers`, `--remove-footers`, `--header-pattern`, `--footer-pattern`, `--no-page-numbers`, `--supersample 1\|2`, `--soft-clamp`, `--physics`, `--human-like`, `--margin-drift-mm`, `--lead-in-mm`, `--export-diagrams-svg`, `--export-diagrams-pdf`, `--diagram-grid`, `--diagram-node-indices`, `--ghost`, `--trace-opacity`, `--dry-run`, `--preview-dpi`, `--resume`, `--grayscale-pdf`, `--engine auto\|native\|libreoffice`, `--debug`, `--config`, `--json` |
 | `tulisin text [TEXT\|-]` | Render Markdown or `--plain` text with optional `--title` |
 | `tulisin inspect <file>` | Inspect blocks, tables, diagrams, headers/footers, and glyph coverage |
 | `tulisin export <imgs...> -o out.pdf` | Combine ordered PNG images into an A4 portrait PDF |
