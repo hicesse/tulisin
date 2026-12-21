@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from tulisin.config import AppConfig
 from tulisin.diagram_renderer import DiagramRenderer
@@ -29,9 +29,16 @@ from tulisin.models import (
     TextBlock,
 )
 from tulisin.pdf_reader import PDFReader
-from tulisin.natural_text import TextOrientationPlanner, TextSpacingPlanner
+from tulisin.natural_text import (
+    PhysicsWritingState,
+    TextOrientationPlanner,
+    TextSpacingPlanner,
+    compute_margin_drift_px,
+    compute_paragraph_lead_in_px,
+)
 from tulisin.table_renderer import TableRenderer, draw_hand_drawn_line, draw_hand_drawn_rect
 from tulisin.text_renderer import RenderTextResult, StyledRun, TextRenderer
+from tulisin.vector_exporter import ExportedDiagramArtifact, export_diagram_pdf, export_diagram_svg
 
 
 _CALLOUT_BREAK_START_RE = None
@@ -151,6 +158,32 @@ class ComposedPageResult:
     applied_line_spacing_mults: list[float] = field(default_factory=list)
     removed_header_footer_entries: list[dict[str, Any]] = field(default_factory=list)
     preserved_page_numbers: list[str] = field(default_factory=list)
+    diagram_knockout_zones: list[tuple[float, float, float, float]] = field(default_factory=list)
+    exported_diagrams: list[ExportedDiagramArtifact] = field(default_factory=list)
+    applied_margin_drifts_px: list[float] = field(default_factory=list)
+    page_fatigue_level: float = 0.0
+
+
+def _apply_trace_or_ghost_guide(
+    canvas: Image.Image,
+    *,
+    ghost_mode: bool,
+    trace_opacity: float,
+    ghost_color: str,
+) -> Image.Image:
+    """Apply print/copy-friendly ghost tint or reduced trace opacity without altering glyph geometry."""
+    op = max(0.05, min(1.0, float(trace_opacity)))
+    if not ghost_mode and op >= 0.999:
+        return canvas
+    gray = canvas.convert("L")
+    if ghost_mode:
+        tinted = ImageOps.colorize(gray, black=ghost_color, white="#FFFFFF")
+        if op < 0.999:
+            white = Image.new("RGB", tinted.size, "#FFFFFF")
+            return Image.blend(white, tinted, alpha=op)
+        return tinted
+    white = Image.new("RGB", canvas.size, "#FFFFFF")
+    return Image.blend(white, canvas.convert("RGB"), alpha=op)
 
 
 class PageComposer:
@@ -171,6 +204,8 @@ class PageComposer:
         save_image_path: Path | None = None,
         save_debug_path: Path | None = None,
         create_debug: bool | None = None,
+        diagram_export_dir: Path | None = None,
+        total_pages: int = 1,
     ) -> ComposedPageResult:
         self.font_manager.reset_tracking()
         pc = self.config.page
@@ -179,6 +214,7 @@ class PageComposer:
 
         scale_x = pc.width / max(1.0, layout.width_pt)
         scale_y = pc.height / max(1.0, layout.height_pt)
+        dpi_scale = pc.dpi / 300.0
 
         rng = random.Random(self.config.handwriting.random_seed + layout.page_number * 10007)
         hw_on = self.config.handwriting.enabled
@@ -189,7 +225,7 @@ class PageComposer:
         margin_right = float(pc.margins.right)
         margin_bottom = float(pc.margins.bottom)
         usable_right = pc.width - margin_right
-        footer_reserve_y = pc.height - margin_bottom - 52.0
+        footer_reserve_y = pc.height - margin_bottom - 52.0 * dpi_scale
 
         # Compute consistent horizontal content bounds from source page elements so header,
         # tables, callouts, headings, rules, and footer align cleanly to one vertical grid.
@@ -221,6 +257,21 @@ class PageComposer:
         applied_line_spacing_mults: list[float] = []
         removed_header_footer_entries: list[dict[str, Any]] = []
         preserved_page_numbers: list[str] = []
+        diagram_knockout_zones: list[tuple[float, float, float, float]] = []
+        exported_diagrams: list[ExportedDiagramArtifact] = []
+        applied_margin_drifts_px: list[float] = []
+        hl_cfg = self.config.human_layout
+        physics_state = (
+            PhysicsWritingState(
+                self.config.natural_physics,
+                page_number=layout.page_number,
+                total_pages=total_pages,
+                cross_page_fatigue=bool(hl_cfg.enabled and hl_cfg.cross_page_fatigue),
+                cross_page_fatigue_cap=hl_cfg.cross_page_fatigue_cap,
+            )
+            if self.config.natural_physics.enabled
+            else None
+        )
 
         hf_cfg = self.config.header_footer_cleanup
         content_bboxes: list[BBox] = (
@@ -336,21 +387,21 @@ class PageComposer:
             else:
                 kept_headers = list(layout.header_blocks)
 
-            hdr_y = max(68.0, min(b.bbox[1] for b in layout.header_blocks) * scale_y)
+            hdr_y = max(68.0 * dpi_scale, min(b.bbox[1] for b in layout.header_blocks) * scale_y)
             hdr_size = self.config.font.footer_size
             if not kept_headers and removed_headers:
                 if not hf_cfg.remove_decorative_rules:
                     draw_hand_drawn_line(
                         draw,
-                        (content_left, hdr_y + hdr_size * 1.15 + 10.0),
-                        (content_right, hdr_y + hdr_size * 1.15 + 10.0),
+                        (content_left, hdr_y + hdr_size * 1.15 + 10.0 * dpi_scale),
+                        (content_right, hdr_y + hdr_size * 1.15 + 10.0 * dpi_scale),
                         rng,
                         ink=pc.ink,
                         width=1.8,
                         wobble=wobble * 0.75,
                         thickness_variation=thick_var,
                     )
-                cursor_y = hdr_y + hdr_size * 1.15 + 28.0
+                cursor_y = hdr_y + hdr_size * 1.15 + 28.0 * dpi_scale
                 prev_orig_y1 = max(b.bbox[3] for b in layout.header_blocks)
             else:
                 hdr_w = content_right - content_left
@@ -380,7 +431,7 @@ class PageComposer:
                             element_type="header",
                             element_id=f"header_{hblk.block_id}",
                             bbox=h_res.bbox,
-                            container_bbox=(content_left, hdr_y, content_right, hdr_y + 60.0),
+                            container_bbox=(content_left, hdr_y, content_right, hdr_y + 60.0 * dpi_scale),
                             text=h_res.rendered_text,
                             overflowed=h_res.overflowed_x or h_res.overflowed_y,
                             overflow_detail=h_res.overflow_detail,
@@ -393,15 +444,15 @@ class PageComposer:
                 if not (hf_cfg.enabled and hf_cfg.remove_decorative_rules):
                     draw_hand_drawn_line(
                         draw,
-                        (content_left, hdr_bottom + 10.0),
-                        (content_right, hdr_bottom + 10.0),
+                        (content_left, hdr_bottom + 10.0 * dpi_scale),
+                        (content_right, hdr_bottom + 10.0 * dpi_scale),
                         rng,
                         ink=pc.ink,
                         width=1.8,
                         wobble=wobble * 0.75,
                         thickness_variation=thick_var,
                     )
-                cursor_y = hdr_bottom + 28.0
+                cursor_y = hdr_bottom + 28.0 * dpi_scale
                 prev_orig_y1 = max(b.bbox[3] for b in layout.header_blocks)
 
         # Gather flow items sorted by original PDF top coordinate y0
@@ -460,7 +511,7 @@ class PageComposer:
             else:
                 orig_gap_px = max(0.0, (row_orig_y0 - prev_orig_y1) * scale_y)
                 # Keep natural breathing room (minimum 12px for text blocks, 8px for rules)
-                min_gap = 8.0 if (not is_sbs_row and row[0][2] == "rule") else 14.0
+                min_gap = (8.0 if (not is_sbs_row and row[0][2] == "rule") else 14.0) * dpi_scale
                 start_y = cursor_y + max(min_gap, orig_gap_px)
 
             row_end_y = cursor_y
@@ -488,6 +539,36 @@ class PageComposer:
                     # Align top-level headings/titles/eyebrows cleanly to content_left when close to it
                     raw_x0 = max(content_left, blk.bbox[0] * scale_x)
                     bx0 = content_left if abs(raw_x0 - content_left) < 42.0 else raw_x0
+                    lead_in_px = 0.0
+                    is_ref_blk_pre = blk.block_id in ref_block_ids
+                    if (
+                        hl_cfg.enabled
+                        and not is_sbs_row
+                        and blk.role in ("body", "list_item")
+                        and not is_ref_blk_pre
+                    ):
+                        y_norm = max(0.0, min(1.0, start_y / max(1.0, float(pc.height))))
+                        drift_px = compute_margin_drift_px(
+                            hl_cfg,
+                            master_seed=self.config.handwriting.random_seed,
+                            page_number=layout.page_number,
+                            block_id=blk.block_id,
+                            y_norm=y_norm,
+                            dpi=pc.dpi,
+                        )
+                        min_safe_x = max(24.0 * dpi_scale, margin_left * 0.70)
+                        max_safe_x = max(min_safe_x, content_right - 160.0 * dpi_scale)
+                        drifted_x0 = max(min_safe_x, min(max_safe_x, bx0 + drift_px))
+                        applied_margin_drifts_px.append(drifted_x0 - bx0)
+                        bx0 = drifted_x0
+                        if blk.role == "body" and len(blk.text.strip()) >= 45:
+                            lead_in_px = compute_paragraph_lead_in_px(
+                                hl_cfg,
+                                master_seed=self.config.handwriting.random_seed,
+                                page_number=layout.page_number,
+                                block_id=blk.block_id,
+                                dpi=pc.dpi,
+                            )
                     if is_sbs_row:
                         max_w = max(80.0, min(content_right, blk.bbox[2] * scale_x) - bx0)
                     else:
@@ -561,9 +642,18 @@ class PageComposer:
                         )
                         allow_sec = blk.role not in ("eyebrow", "math", "title", "subheading")
                         blk_font_override = planned_block_fonts.get(f"block_{blk.block_id}")
-                        if blk.block_id in ref_block_ids:
+                        is_ref_blk = blk.block_id in ref_block_ids
+                        if is_ref_blk:
                             allow_sec = False
                             blk_font_override = resolved_pref_font
+                        use_phys_blk = (
+                            physics_state
+                            if (
+                                physics_state is not None
+                                and (not is_ref_blk or self.config.natural_physics.table_ref_micro_variation)
+                            )
+                            else None
+                        )
                         res = self.text_renderer.render_runs(
                             canvas,
                             runs,
@@ -583,6 +673,10 @@ class PageComposer:
                             font_key_override=blk_font_override,
                             orientation_planner=ori_planner,
                             spacing_planner=sp_planner,
+                            physics_state=use_phys_blk,
+                            block_subseed_key=f"block_{blk.block_id}",
+                            page_number=layout.page_number,
+                            first_line_indent_px=lead_in_px,
                         )
                     _collect_text_telemetry(res)
 
@@ -672,6 +766,9 @@ class PageComposer:
                         font_key_override=c_font_override,
                         orientation_planner=ori_planner,
                         spacing_planner=sp_planner,
+                        physics_state=physics_state,
+                        block_subseed_key=f"callout_{cbox.box_id}",
+                        page_number=layout.page_number,
                     )
                     _collect_text_telemetry(inner_res)
                     # Symmetric visual padding around rendered callout text
@@ -717,6 +814,8 @@ class PageComposer:
                         max_y_px=footer_reserve_y,
                         orientation_planner=ori_planner,
                         spacing_planner=sp_planner,
+                        physics_state=physics_state,
+                        page_number=layout.page_number,
                     )
                     rendered_boxes.extend(t_res.rendered_boxes)
                     rendered_chunks.append(t_res.rendered_text)
@@ -745,6 +844,69 @@ class PageComposer:
                     rendered_boxes.append(d_res.rendered_box)
                     if d_res.rendered_text:
                         rendered_chunks.append(d_res.rendered_text)
+                    if d_res.knockout_zones:
+                        diagram_knockout_zones.extend(d_res.knockout_zones)
+
+                    dexp = self.config.diagram_export
+                    if (
+                        diagram_export_dir is not None
+                        and diag.reconstructible
+                        and diag.primitives
+                        and (dexp.export_svg or dexp.export_pdf)
+                    ):
+                        svg_p: str | None = None
+                        pdf_p: str | None = None
+                        nodes_meta: list[dict[str, Any]] = []
+                        if dexp.export_svg:
+                            saved_svg, nodes_meta = export_diagram_svg(
+                                diag,
+                                diagram_export_dir / f"page_{layout.page_number:02d}_diagram_{diag.diagram_id}.svg",
+                                page_number=layout.page_number,
+                                page_width_pt=layout.width_pt,
+                                page_height_pt=layout.height_pt,
+                                transform=d_res.transform,
+                                scale_x=scale_x,
+                                scale_y=scale_y,
+                                y_shift_px=y_shift,
+                                include_grid=dexp.include_grid,
+                                grid_step_pt=dexp.grid_step_pt,
+                                include_node_indices=dexp.include_node_indices,
+                                ghost_mode=self.config.rendering.ghost_mode,
+                                trace_opacity=self.config.rendering.trace_opacity,
+                                ghost_color=self.config.rendering.ghost_color,
+                                directional_stroke=bool(hl_cfg.enabled and hl_cfg.directional_graph_stroke),
+                            )
+                            svg_p = str(saved_svg)
+                        if dexp.export_pdf:
+                            saved_dpdf, nodes_meta = export_diagram_pdf(
+                                diag,
+                                diagram_export_dir / f"page_{layout.page_number:02d}_diagram_{diag.diagram_id}.pdf",
+                                page_number=layout.page_number,
+                                page_width_pt=layout.width_pt,
+                                page_height_pt=layout.height_pt,
+                                transform=d_res.transform,
+                                scale_x=scale_x,
+                                scale_y=scale_y,
+                                y_shift_px=y_shift,
+                                include_grid=dexp.include_grid,
+                                grid_step_pt=dexp.grid_step_pt,
+                                include_node_indices=dexp.include_node_indices,
+                                ghost_mode=self.config.rendering.ghost_mode,
+                                trace_opacity=self.config.rendering.trace_opacity,
+                                ghost_color=self.config.rendering.ghost_color,
+                                directional_stroke=bool(hl_cfg.enabled and hl_cfg.directional_graph_stroke),
+                            )
+                            pdf_p = str(saved_dpdf)
+                        exported_diagrams.append(
+                            ExportedDiagramArtifact(
+                                page_number=layout.page_number,
+                                diagram_id=diag.diagram_id,
+                                bbox_pt=diag.bbox,
+                                svg_path=svg_p,
+                                pdf_path=pdf_p,
+                                nodes=nodes_meta,
+                            )
+                        )
                     row_end_y = max(row_end_y, d_res.bbox[3])
 
             cursor_y = max(cursor_y, row_end_y)
@@ -787,7 +949,7 @@ class PageComposer:
             if kept_footers:
                 footer_y = max(
                     min(b.bbox[1] for b in layout.footer_blocks) * scale_y,
-                    cursor_y + 32.0,
+                    cursor_y + 32.0 * dpi_scale,
                 )
                 if footer_y > pc.height - margin_bottom * 0.45:
                     overflow_warnings.append(
@@ -865,6 +1027,13 @@ class PageComposer:
                     )
                     rendered_chunks.append(f_res.rendered_text)
 
+        canvas = _apply_trace_or_ghost_guide(
+            canvas,
+            ghost_mode=self.config.rendering.ghost_mode,
+            trace_opacity=self.config.rendering.trace_opacity,
+            ghost_color=self.config.rendering.ghost_color,
+        )
+
         if save_image_path is not None:
             save_image_path.parent.mkdir(parents=True, exist_ok=True)
             canvas.save(save_image_path, "PNG", dpi=(pc.dpi, pc.dpi))
@@ -896,6 +1065,10 @@ class PageComposer:
             applied_line_spacing_mults=applied_line_spacing_mults,
             removed_header_footer_entries=removed_header_footer_entries,
             preserved_page_numbers=preserved_page_numbers,
+            diagram_knockout_zones=diagram_knockout_zones,
+            exported_diagrams=exported_diagrams,
+            applied_margin_drifts_px=applied_margin_drifts_px,
+            page_fatigue_level=(physics_state.page_fatigue_level if physics_state is not None else 0.0),
         )
 
     @staticmethod

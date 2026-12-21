@@ -53,6 +53,92 @@ def _add_render_options(p: argparse.ArgumentParser) -> None:
         help="DOCX conversion engine (auto uses native pure-Python OOXML; libreoffice required for .doc/.odt/.rtf).",
     )
     p.add_argument("--debug", action="store_true", help="Also emit layout bounding-box debug overlays.")
+    p.add_argument(
+        "--supersample",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="Opt-in diagram supersampling factor (1=baseline default, 2=2x LANCZOS anti-aliasing).",
+    )
+    p.add_argument(
+        "--soft-clamp",
+        action="store_true",
+        help="Apply soft luminance clamp LUT on supersampled diagrams to deepen thin ink at 300 DPI.",
+    )
+    p.add_argument(
+        "--physics",
+        action="store_true",
+        help="Enable opt-in physics-based realism (row baseline sag, fatigue curve, per-block sub-seeds, diagram cohesion).",
+    )
+    p.add_argument(
+        "--human-like",
+        action="store_true",
+        help="Enable opt-in Stage-2 human-like realism (margin drift, paragraph lead-in, punctuation/list micro-variation, directional graph strokes, canonical cross-page fatigue).",
+    )
+    p.add_argument(
+        "--margin-drift-mm",
+        type=float,
+        default=None,
+        help="Opt-in horizontal margin drift amplitude in mm [0.0..2.0] (auto-enables human_layout).",
+    )
+    p.add_argument(
+        "--lead-in-mm",
+        type=float,
+        default=None,
+        help="Opt-in paragraph first-line lead-in variation in mm [0.0..4.0] (auto-enables human_layout).",
+    )
+    p.add_argument(
+        "--export-diagrams-svg",
+        action="store_true",
+        help="Export reconstructed vector diagrams separately as SVG files aligned to A4 coordinates.",
+    )
+    p.add_argument(
+        "--export-diagrams-pdf",
+        action="store_true",
+        help="Export reconstructed vector diagrams separately as standalone A4-aligned PDF files.",
+    )
+    p.add_argument(
+        "--diagram-grid",
+        action="store_true",
+        help="Overlay a faint coordinate grid on exported SVG/PDF vector diagrams.",
+    )
+    p.add_argument(
+        "--diagram-node-indices",
+        action="store_true",
+        help="Annotate consistent node indices (#0, #1, ...) on exported SVG/PDF vector diagrams.",
+    )
+    p.add_argument(
+        "--ghost",
+        action="store_true",
+        help="Render in print/copy-friendly light blue-gray ghost guide mode for manual paper tracing.",
+    )
+    p.add_argument(
+        "--trace-opacity",
+        type=float,
+        default=None,
+        help="Ink opacity in [0.05, 1.0] for translucent tracing guides (default: 1.0).",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Plan pages, glyph coverage, and outputs without writing PNG or PDF files.",
+    )
+    p.add_argument(
+        "--preview-dpi",
+        type=int,
+        default=None,
+        help="Render a fast low-DPI preview (e.g. 120 or 150 DPI instead of 300 DPI).",
+    )
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse existing valid rendered page PNGs in chunked batches; the combined PDF is still rebuilt using current PDF options (e.g. --grayscale-pdf).",
+    )
+    p.add_argument(
+        "--grayscale-pdf",
+        action="store_true",
+        help="Export monochrome PDFs as lossless 8-bit grayscale (~55%% smaller file size at 300 DPI).",
+    )
     p.add_argument("--config", default=None, help="Optional path to custom config.yaml.")
     p.add_argument("--json", action="store_true", help="Emit pure machine-readable JSON on stdout.")
 
@@ -84,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="Combine rendered PNG images into an A4 portrait PDF.")
     p_export.add_argument("images", nargs="+", help="Directory containing PNGs, or ordered PNG file paths.")
     p_export.add_argument("-o", "--output", required=True, help="Output PDF path.")
+    p_export.add_argument("--grayscale-pdf", action="store_true", help="Embed pages as lossless 8-bit grayscale.")
     p_export.add_argument("--json", action="store_true", help="Emit pure machine-readable JSON on stdout.")
 
     p_spec = sub.add_parser("specimen", help="Generate a handwriting & math fallback font specimen sheet.")
@@ -146,6 +233,18 @@ def main(argv: list[str] | None = None) -> int:
                     seed=args.seed,
                     page_numbers=not args.no_page_numbers,
                     debug=args.debug,
+                    supersample=args.supersample,
+                    soft_clamp=args.soft_clamp,
+                    physics=args.physics,
+                    ghost=args.ghost,
+                    trace_opacity=args.trace_opacity,
+                    dry_run=args.dry_run,
+                    preview_dpi=args.preview_dpi,
+                    resume=args.resume,
+                    grayscale_pdf=args.grayscale_pdf,
+                    human_like=args.human_like,
+                    margin_drift_mm=args.margin_drift_mm,
+                    lead_in_mm=args.lead_in_mm,
                 )
             else:
                 res = render_file(
@@ -164,6 +263,22 @@ def main(argv: list[str] | None = None) -> int:
                     page_numbers=not args.no_page_numbers,
                     title=args.title,
                     debug=args.debug,
+                    supersample=args.supersample,
+                    soft_clamp=args.soft_clamp,
+                    physics=args.physics,
+                    export_diagrams_svg=args.export_diagrams_svg,
+                    export_diagrams_pdf=args.export_diagrams_pdf,
+                    diagram_grid=args.diagram_grid,
+                    diagram_node_indices=args.diagram_node_indices,
+                    ghost=args.ghost,
+                    trace_opacity=args.trace_opacity,
+                    dry_run=args.dry_run,
+                    preview_dpi=args.preview_dpi,
+                    resume=args.resume,
+                    grayscale_pdf=args.grayscale_pdf,
+                    human_like=args.human_like,
+                    margin_drift_mm=args.margin_drift_mm,
+                    lead_in_mm=args.lead_in_mm,
                 )
             if args.json:
                 print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
@@ -184,6 +299,18 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
                 page_numbers=not args.no_page_numbers,
                 debug=args.debug,
+                supersample=args.supersample,
+                soft_clamp=args.soft_clamp,
+                physics=args.physics,
+                ghost=args.ghost,
+                trace_opacity=args.trace_opacity,
+                dry_run=args.dry_run,
+                preview_dpi=args.preview_dpi,
+                resume=args.resume,
+                grayscale_pdf=args.grayscale_pdf,
+                human_like=args.human_like,
+                margin_drift_mm=args.margin_drift_mm,
+                lead_in_mm=args.lead_in_mm,
             )
             if args.json:
                 print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
@@ -207,7 +334,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "export":
             sources = [Path(p) for p in args.images]
-            payload = export_pdf(sources[0] if len(sources) == 1 else sources, args.output)
+            payload = export_pdf(
+                sources[0] if len(sources) == 1 else sources,
+                args.output,
+                grayscale=args.grayscale_pdf,
+            )
             if args.json:
                 print(json.dumps(payload, indent=2, ensure_ascii=False))
             else:

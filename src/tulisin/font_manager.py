@@ -224,11 +224,14 @@ class FontManager:
 
         self.fallback_paths: list[Path] = []
         self.fallback_cmaps: dict[Path, set[int]] = {}
+        self.fallback_calibration: dict[Path, tuple[float, float]] = {}
+        self._primary_optical_metrics: dict[str, float] | None = None
         for raw_fb in discover_fallback_fonts(config.font.fallback_fonts):
             fb_path = Path(raw_fb) if Path(raw_fb).is_absolute() else config.resolve_path(raw_fb)
             if fb_path.exists():
                 self.fallback_paths.append(fb_path)
                 self.fallback_cmaps[fb_path] = self._load_cmap(fb_path)
+                self.fallback_calibration[fb_path] = self._compute_fallback_calibration(fb_path)
 
         self._font_cache: dict[tuple[Path, int], ImageFont.FreeTypeFont] = {}
         self._fallback_counts: Counter[tuple[str, str]] = Counter()
@@ -470,6 +473,84 @@ class FontManager:
             "missing": sorted(missing),
         }
 
+    @staticmethod
+    def compute_font_optical_metrics(font_path: Path) -> dict[str, float]:
+        """Compute cap-height/x-height ratios from OS/2 metrics (falling back to glyph bounds)."""
+        with TTFont(font_path) as tt:
+            upm = float(tt["head"].unitsPerEm or 1000)
+            os2 = tt["OS/2"] if "OS/2" in tt else None
+            cap_os2 = getattr(os2, "sCapHeight", None) if os2 is not None else None
+            xh_os2 = getattr(os2, "sxHeight", None) if os2 is not None else None
+            hhea = tt["hhea"] if "hhea" in tt else None
+            asc = float(getattr(hhea, "ascent", upm * 0.8)) / upm
+            desc = float(getattr(hhea, "descent", -upm * 0.2)) / upm
+        cap_ratio = float(cap_os2) / upm if cap_os2 else 0.0
+        xh_ratio = float(xh_os2) / upm if xh_os2 else 0.0
+        if cap_ratio <= 0.0 or xh_ratio <= 0.0:
+            ref_sz = 64
+            fnt = ImageFont.truetype(str(font_path), size=ref_sz)
+            if cap_ratio <= 0.0:
+                bb = fnt.getbbox("H", anchor="ls")
+                cap_ratio = max(0.0, float(bb[3] - bb[1]) / ref_sz) if bb else 0.70
+            if xh_ratio <= 0.0:
+                bb = fnt.getbbox("x", anchor="ls")
+                xh_ratio = max(0.0, float(bb[3] - bb[1]) / ref_sz) if bb else 0.50
+        return {
+            "upm": upm,
+            "cap_ratio": round(cap_ratio, 4),
+            "xh_ratio": round(xh_ratio, 4),
+            "ascent_ratio": round(asc, 4),
+            "descent_ratio": round(desc, 4),
+        }
+
+    def _compute_fallback_calibration(self, fb_path: Path) -> tuple[float, float]:
+        """Return (optical_scale, y_offset_ratio) for a fallback font.
+
+        Priority:
+        1. Explicit configured match in ``config.font.fallback_metrics`` (by filename substring).
+        2. Optional auto-normalization when ``config.font.auto_normalize_fallbacks`` is enabled
+           (blending cap-height & x-height ratios without forcing vertical offset if already aligned).
+        3. Calibrated baseline default ``(0.94, 0.0)``.
+        """
+        fname = fb_path.name.lower()
+        for key, spec in self.config.font.fallback_metrics.items():
+            if key and key.lower() in fname:
+                return (float(spec.optical_scale), float(spec.y_offset_ratio))
+
+        if self.config.font.auto_normalize_fallbacks:
+            if self._primary_optical_metrics is None:
+                self._primary_optical_metrics = self.compute_font_optical_metrics(self.primary_path)
+            fb_m = self.compute_font_optical_metrics(fb_path)
+            p_cap = self._primary_optical_metrics["cap_ratio"]
+            p_xh = self._primary_optical_metrics["xh_ratio"]
+            f_cap = max(0.25, fb_m["cap_ratio"])
+            f_xh = max(0.20, fb_m["xh_ratio"])
+            # 60/40 cap-height + x-height optical blend clamped to safe legible bounds
+            blend = 0.60 * (p_cap / f_cap) + 0.40 * (p_xh / f_xh)
+            opt_scale = max(0.70, min(1.12, round(blend, 3)))
+            return (opt_scale, 0.0)
+
+        return (0.94, 0.0)
+
+    def get_fallback_calibration_report(self) -> dict[str, dict[str, Any]]:
+        """Return measured optical ratios and active scale/offset for primary and all fallback fonts."""
+        p_metrics = self.compute_font_optical_metrics(self.primary_path)
+        report: dict[str, Any] = {
+            "primary": {
+                "font": self.primary_path.name,
+                **p_metrics,
+            },
+            "fallbacks": {},
+        }
+        for fp in self.fallback_paths:
+            sc, y_off = self.fallback_calibration.get(fp, (0.94, 0.0))
+            report["fallbacks"][fp.name] = {
+                **self.compute_font_optical_metrics(fp),
+                "optical_scale": sc,
+                "y_offset_ratio": y_off,
+            }
+        return report
+
     def _find_fallback(self, ch: str) -> Path | None:
         cp = ord(ch)
         for fb_path in self.fallback_paths:
@@ -515,7 +596,8 @@ class FontManager:
                 )
             fb_path = self._find_fallback(ch)
             if fb_path is not None:
-                fb_size = max(10, int(round(sub_size * 0.94)))
+                fb_scale, fb_y_ratio = self.fallback_calibration.get(fb_path, (0.94, 0.0))
+                fb_size = max(10, int(round(sub_size * fb_scale)))
                 if record:
                     self._fallback_counts[(ch, fb_path.name)] += 1
                 return ResolvedGlyph(
@@ -525,7 +607,7 @@ class FontManager:
                     font_source=fb_path.name,
                     font_key="fallback",
                     size_px=fb_size,
-                    y_offset_px=sub_offset,
+                    y_offset_px=sub_offset + fb_y_ratio * sub_size,
                     is_math_symbol=True,
                     is_fallback=True,
                 )
@@ -649,7 +731,8 @@ class FontManager:
         # 7. Fallback math/Unicode font chain
         fb_path = self._find_fallback(ch)
         if fb_path is not None:
-            fb_size = max(10, int(round(size_px * 0.94)))
+            fb_scale, fb_y_ratio = self.fallback_calibration.get(fb_path, (0.94, 0.0))
+            fb_size = max(10, int(round(size_px * fb_scale)))
             if record:
                 self._fallback_counts[(ch, fb_path.name)] += 1
             return ResolvedGlyph(
@@ -659,7 +742,7 @@ class FontManager:
                 font_source=fb_path.name,
                 font_key="fallback",
                 size_px=fb_size,
-                y_offset_px=0.0,
+                y_offset_px=fb_y_ratio * size_px,
                 is_math_symbol=True,
                 is_fallback=True,
             )

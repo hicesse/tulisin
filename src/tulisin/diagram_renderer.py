@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import io
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -37,6 +38,47 @@ class DiagramRenderResult:
     rendered_box: RenderedBox
     rendered_text: str = ""
     natural_telemetry: dict[str, Any] | None = None
+    knockout_zones: list[tuple[float, float, float, float]] = field(default_factory=list)
+    transform: DiagramTransform | None = None
+
+
+def apply_soft_luminance_clamp(
+    img: Image.Image,
+    black_cut: float = 20.0,
+    white_cut: float = 245.0,
+    gamma: float = 0.82,
+) -> Image.Image:
+    """Fast pure-PIL 256-entry LUT soft luminance clamp preserving AA edges & pure #000000 ink cores."""
+    span = max(1.0, white_cut - black_cut)
+    lut = [
+        max(0, min(255, int(round((max(0.0, min(1.0, (i - black_cut) / span)) ** gamma) * 255.0))))
+        for i in range(256)
+    ]
+    if img.mode == "RGB":
+        return img.point(lut * 3)
+    if img.mode == "L":
+        return img.point(lut)
+    return img
+
+
+def _scale_transform(
+    transform: DiagramTransform,
+    ox: float,
+    oy: float,
+    ss: float,
+) -> DiagramTransform:
+    """Return a coordinate-scaled copy of DiagramTransform for local supersampled diagram rendering."""
+    out = DiagramTransform(
+        card_frame_idx=transform.card_frame_idx,
+        prim_tilts=dict(transform.prim_tilts),
+    )
+    for k, (cx, cy, rx, ry) in transform.prim_circles.items():
+        out.prim_circles[k] = ((cx - ox) * ss, (cy - oy) * ss, rx * ss, ry * ss)
+    for k, pts in transform.prim_points.items():
+        out.prim_points[k] = [((px - ox) * ss, (py - oy) * ss) for px, py in pts]
+    for k, bb in transform.prim_bboxes.items():
+        out.prim_bboxes[k] = ((bb[0] - ox) * ss, (bb[1] - oy) * ss, (bb[2] - ox) * ss, (bb[3] - oy) * ss)
+    return out
 
 
 def draw_hand_drawn_circle(
@@ -448,13 +490,70 @@ class DiagramRenderer:
                         inline_knockout_zones[idx] = (cx, cy, ko_rx, ko_ry)
 
         ko_arg = dash_knockout_zones if dash_knockout_zones else None
-        for idx, prim in layer1:
-            self._render_natural_primitive(
-                canvas, draw, idx, prim, transform, scale_x, diag_rng,
-                dash_knockout_zones=ko_arg,
+        ss = max(1, min(2, int(self.config.rendering.diagram_supersample)))
+        cohesion_on = bool(self.config.natural_physics.enabled and self.config.natural_physics.diagram_cohesion)
+
+        if ss > 1:
+            pad_px = 28
+            x0_i = max(0, int(math.floor(target_bbox[0])) - pad_px)
+            y0_i = max(0, int(math.floor(target_bbox[1])) - pad_px)
+            x1_i = min(canvas.width, int(math.ceil(target_bbox[2])) + pad_px)
+            y1_i = min(canvas.height, int(math.ceil(target_bbox[3])) + pad_px)
+            crop_w = max(8, x1_i - x0_i)
+            crop_h = max(8, y1_i - y0_i)
+            ss_canvas = Image.new("RGB", (crop_w * ss, crop_h * ss), "#FFFFFF")
+            ss_draw = ImageDraw.Draw(ss_canvas)
+            ss_transform = _scale_transform(transform, float(x0_i), float(y0_i), float(ss))
+            ss_ko = (
+                [((kx - x0_i) * ss, (ky - y0_i) * ss, krx * ss, kry * ss) for kx, ky, krx, kry in dash_knockout_zones]
+                if dash_knockout_zones
+                else None
             )
-        for idx, prim in layer2:
-            self._render_natural_primitive(canvas, draw, idx, prim, transform, scale_x, diag_rng)
+            ss_nd_cfg = copy.deepcopy(nd_cfg)
+            if cohesion_on:
+                ss_nd_cfg.line_wobble = min(
+                    ss_nd_cfg.line_wobble, max(1.6, self.config.handwriting.baseline_variation * 1.35)
+                )
+            ss_nd_cfg.line_wobble *= ss
+            ss_nd_cfg.concentric_center_jitter *= ss
+            ss_nd_cfg.concentric_min_gap_px *= ss
+            for idx, prim in layer1:
+                self._render_natural_primitive(
+                    ss_canvas, ss_draw, idx, prim, ss_transform, scale_x * ss, diag_rng,
+                    dash_knockout_zones=ss_ko,
+                    stroke_scale=float(ss),
+                    nd_cfg_override=ss_nd_cfg,
+                )
+            for idx, prim in layer2:
+                self._render_natural_primitive(
+                    ss_canvas, ss_draw, idx, prim, ss_transform, scale_x * ss, diag_rng,
+                    stroke_scale=float(ss),
+                    nd_cfg_override=ss_nd_cfg,
+                )
+            down = ss_canvas.resize((crop_w, crop_h), Image.Resampling.LANCZOS)
+            if self.config.rendering.soft_luminance_clamp:
+                down = apply_soft_luminance_clamp(down)
+            canvas.paste(down, (x0_i, y0_i))
+            transform.dash_lengths.extend(d / ss for d in ss_transform.dash_lengths)
+            transform.gap_lengths.extend(g / ss for g in ss_transform.gap_lengths)
+            transform.concentric_stats.extend(ss_transform.concentric_stats)
+        else:
+            eff_nd_cfg = copy.deepcopy(nd_cfg) if cohesion_on else None
+            if eff_nd_cfg is not None:
+                eff_nd_cfg.line_wobble = min(
+                    eff_nd_cfg.line_wobble, max(1.6, self.config.handwriting.baseline_variation * 1.35)
+                )
+            for idx, prim in layer1:
+                self._render_natural_primitive(
+                    canvas, draw, idx, prim, transform, scale_x, diag_rng,
+                    dash_knockout_zones=ko_arg,
+                    nd_cfg_override=eff_nd_cfg,
+                )
+            for idx, prim in layer2:
+                self._render_natural_primitive(
+                    canvas, draw, idx, prim, transform, scale_x, diag_rng,
+                    nd_cfg_override=eff_nd_cfg,
+                )
 
         drawn_labels: list[str] = []
         for idx, prim in layer3:
@@ -469,6 +568,7 @@ class DiagramRenderer:
         telemetry["diagram_id"] = diagram.diagram_id
         telemetry["page_number"] = page_number
         telemetry["seed"] = nd_cfg.seed
+        telemetry["supersample"] = ss
         self.telemetry_by_diagram[(page_number, diagram.diagram_id)] = telemetry
 
         diagram.status = "HANDWRITTEN"
@@ -484,6 +584,8 @@ class DiagramRenderer:
             ),
             rendered_text=rendered_text,
             natural_telemetry=telemetry,
+            knockout_zones=list(inline_knockout_zones.values()),
+            transform=transform,
         )
 
     def _render_natural_primitive(
@@ -498,8 +600,12 @@ class DiagramRenderer:
         *,
         dash_knockout_zones: list[tuple[float, float, float, float]] | None = None,
         inline_knockout_zones: dict[int, tuple[float, float, float, float]] | None = None,
+        stroke_scale: float = 1.0,
+        nd_cfg_override=None,
     ) -> str:
-        nd_cfg = self.config.natural_diagram_mode
+        nd_cfg = nd_cfg_override if nd_cfg_override is not None else self.config.natural_diagram_mode
+        dir_stroke = bool(self.config.human_layout.enabled and self.config.human_layout.directional_graph_stroke)
+        s = stroke_scale
         ink = "#000000"
         bg = "#FFFFFF"
 
@@ -511,19 +617,21 @@ class DiagramRenderer:
             if prim.dashed:
                 if prim.highlighted:
                     draw_natural_dashed_polyline(
-                        draw, [p1, p2], rng, nd_cfg, width=5.0, dash_px=21.0, gap_px=10.5,
+                        draw, [p1, p2], rng, nd_cfg, width=5.0 * s, dash_px=21.0 * s, gap_px=10.5 * s,
                         dash_lengths_out=transform.dash_lengths, gap_lengths_out=transform.gap_lengths, ink=ink,
                         knockout_zones=dash_knockout_zones,
+                        directional_stroke=dir_stroke,
                     )
                 else:
                     draw_natural_dashed_polyline(
-                        draw, [p1, p2], rng, nd_cfg, width=2.4, dash_px=18.0, gap_px=12.0,
+                        draw, [p1, p2], rng, nd_cfg, width=2.4 * s, dash_px=18.0 * s, gap_px=12.0 * s,
                         dash_lengths_out=transform.dash_lengths, gap_lengths_out=transform.gap_lengths, ink=ink,
                         knockout_zones=dash_knockout_zones,
+                        directional_stroke=dir_stroke,
                     )
             else:
-                lw = 5.6 if prim.highlighted else 3.4
-                draw_natural_line(draw, p1, p2, rng, nd_cfg, width=lw, ink=ink)
+                lw = (5.6 if prim.highlighted else 3.4) * s
+                draw_natural_line(draw, p1, p2, rng, nd_cfg, width=lw, ink=ink, directional_stroke=dir_stroke)
             return ""
 
         if prim.kind == "polyline":
@@ -533,27 +641,29 @@ class DiagramRenderer:
             if prim.dashed:
                 if prim.highlighted:
                     draw_natural_dashed_polyline(
-                        draw, pts, rng, nd_cfg, width=5.0, dash_px=21.0, gap_px=10.5,
+                        draw, pts, rng, nd_cfg, width=5.0 * s, dash_px=21.0 * s, gap_px=10.5 * s,
                         dash_lengths_out=transform.dash_lengths, gap_lengths_out=transform.gap_lengths, ink=ink,
                         knockout_zones=dash_knockout_zones,
+                        directional_stroke=dir_stroke,
                     )
                 else:
                     draw_natural_dashed_polyline(
-                        draw, pts, rng, nd_cfg, width=2.4, dash_px=18.0, gap_px=12.0,
+                        draw, pts, rng, nd_cfg, width=2.4 * s, dash_px=18.0 * s, gap_px=12.0 * s,
                         dash_lengths_out=transform.dash_lengths, gap_lengths_out=transform.gap_lengths, ink=ink,
                         knockout_zones=dash_knockout_zones,
+                        directional_stroke=dir_stroke,
                     )
             else:
-                lw = 5.6 if prim.highlighted else 3.4
-                draw_natural_polyline(draw, pts, rng, nd_cfg, width=lw, ink=ink)
+                lw = (5.6 if prim.highlighted else 3.4) * s
+                draw_natural_polyline(draw, pts, rng, nd_cfg, width=lw, ink=ink, directional_stroke=dir_stroke)
             return ""
 
         if prim.kind == "arrow":
             pts = transform.prim_points.get(idx, [])
             if len(pts) < 2:
                 return ""
-            lw = 5.0 if prim.highlighted else 3.0
-            draw_natural_arrow(draw, pts[0], pts[-1], rng, nd_cfg, width=lw, ink=ink)
+            lw = (5.0 if prim.highlighted else 3.0) * s
+            draw_natural_arrow(draw, pts[0], pts[-1], rng, nd_cfg, width=lw, head_len=16.0 * s, ink=ink)
             return ""
 
         if prim.kind == "polygon":
@@ -570,15 +680,15 @@ class DiagramRenderer:
             is_card = idx == transform.card_frame_idx
             tilt_deg = transform.prim_tilts.get(idx, 0.0)
             if prim.fill_white:
-                pad = 3.0
+                pad = 3.0 * s
                 padded: BBox = (rb[0] - pad, rb[1] - pad, rb[2] + pad, rb[3] + pad)
-                bw = 3.6 if prim.highlighted else 2.2
+                bw = (3.6 if prim.highlighted else 2.2) * s
                 draw_natural_rect(
                     draw, padded, rng, nd_cfg, width=bw, fill_white=True,
                     is_card_frame=False, tilt_deg=tilt_deg, ink=ink,
                 )
             else:
-                bw = max(2.2, min(3.2, prim.stroke_width * 2.0))
+                bw = max(2.2, min(3.2, prim.stroke_width * 2.0)) * s
                 draw_natural_rect(
                     draw, rb, rng, nd_cfg, width=bw, fill_white=False,
                     is_card_frame=is_card, tilt_deg=tilt_deg, ink=ink,
@@ -592,8 +702,9 @@ class DiagramRenderer:
             cx, cy, rx, ry = circ
             draw_natural_circle(
                 draw, (cx, cy), rx, ry, rng, nd_cfg,
-                width=4.0, fill_white=prim.fill_white, highlighted=prim.highlighted, ink=ink,
+                width=4.0 * s, fill_white=prim.fill_white, highlighted=prim.highlighted, ink=ink,
                 concentric_stats_out=transform.concentric_stats,
+                directional_stroke=dir_stroke,
             )
             return ""
 
@@ -606,9 +717,12 @@ class DiagramRenderer:
             cx = (bx0 + bx1) * 0.5
             cy = (by0 + by1) * 0.5
 
+            dpi_scale = self.config.page.dpi / 300.0
             if prim.font_size_pt > 0:
                 raw_sz = prim.font_size_pt * scale_x * 0.88
-                sz_px = max(21, min(36, int(round(raw_sz))))
+                sz_lo = max(10, int(round(21 * dpi_scale)))
+                sz_hi = max(14, int(round(36 * dpi_scale)))
+                sz_px = max(sz_lo, min(sz_hi, int(round(raw_sz))))
             else:
                 sz_px = self.config.font.table_size
 

@@ -99,6 +99,7 @@ def load_text_document(
     title: str | None = None,
     markdown: bool = True,
     page_numbers: bool = True,
+    block_aware: bool = True,
     source_label: str = "<text>",
 ) -> LoadedDocument:
     blocks = (
@@ -106,7 +107,7 @@ def load_text_document(
         if markdown
         else parse_plain_text_to_blocks(text, title=title)
     )
-    extracted_pages, layouts = paginate_doc_blocks(blocks, page_numbers=page_numbers)
+    extracted_pages, layouts = paginate_doc_blocks(blocks, page_numbers=page_numbers, block_aware=block_aware)
     return LoadedDocument(
         source=source_label,
         input_format="markdown" if markdown else "text",
@@ -142,7 +143,9 @@ def load_document(
             raise
 
     if fmt == "docx":
-        ext_pages, layouts = parse_docx_to_pages(path, page_numbers=page_numbers)
+        ext_pages, layouts = parse_docx_to_pages(
+            path, page_numbers=page_numbers, block_aware=cfg.rendering.block_aware_pagination
+        )
         return LoadedDocument(
             source=str(path),
             input_format="docx",
@@ -156,5 +159,6 @@ def load_document(
         title=title,
         markdown=(fmt == "markdown"),
         page_numbers=page_numbers,
+        block_aware=cfg.rendering.block_aware_pagination,
         source_label=str(path),
     )

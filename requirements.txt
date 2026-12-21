@@ -3,4 +3,5 @@ Pillow>=10.0.0
 reportlab>=4.0.0
 fonttools>=4.50.0
 PyYAML>=6.0.1
-python-docx>=1.1.0
+# Optional: numpy + pytest + python-docx for dev/test/example generation (`pip install -e ".[dev]"`)
+# Optional system tool: LibreOffice (`soffice`) for legacy .doc / .odt / .rtf inputs

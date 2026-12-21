@@ -411,10 +411,44 @@ def _estimate_table_height(table: DocTable, total_w_pt: float, font_size_pt: flo
     return y_acc, col_edges, row_edges
 
 
+_REF_ENTRY_RE = re.compile(r"^\[\d+\]\s+")
+
+
+def _split_oversized_table(table: DocTable, max_page_h_pt: float) -> list[DocTable]:
+    """Split a tall table across pages cleanly while repeating the header row on continuations."""
+    est_h, _, row_edges = _estimate_table_height(table, CONTENT_WIDTH_PT)
+    if est_h <= max_page_h_pt or len(table.rows) <= 2:
+        return [table]
+
+    header_row = table.rows[0] if table.has_header_row else None
+    body_rows = table.rows[1:] if table.has_header_row else table.rows
+    header_h = (row_edges[1] - row_edges[0]) if (header_row is not None and len(row_edges) > 1) else 0.0
+    body_heights = [
+        row_edges[i + 1] - row_edges[i]
+        for i in range(1 if header_row is not None else 0, len(table.rows))
+    ]
+
+    chunks: list[DocTable] = []
+    cur_rows: list[list[DocCell]] = [header_row] if header_row is not None else []
+    cur_h = header_h
+    for r, rh in zip(body_rows, body_heights):
+        if len(cur_rows) > (1 if header_row is not None else 0) and (cur_h + rh > max_page_h_pt):
+            chunks.append(DocTable(rows=cur_rows, has_header_row=table.has_header_row))
+            cur_rows = ([header_row] if header_row is not None else []) + [r]
+            cur_h = header_h + rh
+        else:
+            cur_rows.append(r)
+            cur_h += rh
+    if cur_rows:
+        chunks.append(DocTable(rows=cur_rows, has_header_row=table.has_header_row))
+    return chunks
+
+
 def paginate_doc_blocks(
     doc_blocks: list[DocBlock],
     *,
     page_numbers: bool = True,
+    block_aware: bool = True,
 ) -> tuple[list[ExtractedPage], list[PageLayout]]:
     """Paginate structured DocBlocks onto A4 PageLayout & ExtractedPage pairs."""
     if not doc_blocks:
@@ -422,6 +456,7 @@ def paginate_doc_blocks(
 
     pages_items: list[list[tuple[str, float, float, object]]] = [[]]
     cur_y = TOP_Y_PT
+    max_usable_h = BOTTOM_LIMIT_PT - TOP_Y_PT
 
     role_sizes = {
         "title": 16.0,
@@ -444,7 +479,22 @@ def paginate_doc_blocks(
         "table": 11.0,
     }
 
-    for db in doc_blocks:
+    def _estimate_block_height(block: DocBlock) -> float:
+        if block.kind == "rule":
+            return 8.0
+        if block.kind == "table" and block.table is not None:
+            th, _, _ = _estimate_table_height(block.table, CONTENT_WIDTH_PT)
+            return th
+        fs = block.font_size_pt or role_sizes.get(block.kind, 9.4)
+        x0 = CONTENT_X0_PT + block.indent_pt
+        pad_extra = 18.0 if block.kind in ("blockquote", "code") else 0.0
+        _, end_y = _doc_runs_to_text_lines(block.runs, x0, 0.0, CONTENT_X1_PT - (14.0 if pad_extra else 0.0), fs)
+        return end_y + pad_extra
+
+    i = 0
+    n_blocks = len(doc_blocks)
+    while i < n_blocks:
+        db = doc_blocks[i]
         if db.kind == "rule":
             est_h = 8.0
             if cur_y + est_h > BOTTOM_LIMIT_PT and pages_items[-1]:
@@ -452,32 +502,53 @@ def paginate_doc_blocks(
                 cur_y = TOP_Y_PT
             pages_items[-1].append(("rule", cur_y, cur_y + 4.0, db))
             cur_y += 12.0
+            i += 1
             continue
 
         if db.kind == "table" and db.table is not None:
-            est_h, _, _ = _estimate_table_height(db.table, CONTENT_WIDTH_PT)
-            if cur_y + est_h > BOTTOM_LIMIT_PT and pages_items[-1]:
-                pages_items.append([])
-                cur_y = TOP_Y_PT
-            pages_items[-1].append(("table", cur_y, cur_y + est_h, db))
-            cur_y += est_h + role_gaps["table"]
+            table_chunks = _split_oversized_table(db.table, max_usable_h - 10.0) if block_aware else [db.table]
+            for tbl_part in table_chunks:
+                est_h, _, _ = _estimate_table_height(tbl_part, CONTENT_WIDTH_PT)
+                if cur_y + est_h > BOTTOM_LIMIT_PT and pages_items[-1]:
+                    pages_items.append([])
+                    cur_y = TOP_Y_PT
+                part_block = DocBlock(kind="table", table=tbl_part)
+                pages_items[-1].append(("table", cur_y, cur_y + est_h, part_block))
+                cur_y += est_h + role_gaps["table"]
+            i += 1
             continue
 
-        fs = db.font_size_pt or role_sizes.get(db.kind, 9.4)
-        x0 = CONTENT_X0_PT + db.indent_pt
-        x1 = CONTENT_X1_PT
-        pad_extra = 18.0 if db.kind in ("blockquote", "code") else 0.0
-        _, end_y = _doc_runs_to_text_lines(db.runs, x0, cur_y, x1 - (14.0 if pad_extra else 0.0), fs)
-        est_h = (end_y - cur_y) + pad_extra
+        # Block-aware reference group protection: avoid starting a short [1]..[n] block at the very bottom
+        if block_aware and db.kind in ("body", "list_item") and _REF_ENTRY_RE.match(db.text.lstrip()):
+            ref_group_h = _estimate_block_height(db)
+            j = i + 1
+            while j < n_blocks and j < i + 4 and _REF_ENTRY_RE.match(doc_blocks[j].text.lstrip()):
+                ref_group_h += role_gaps.get(doc_blocks[j].kind, 7.5) + _estimate_block_height(doc_blocks[j])
+                j += 1
+            # If at least 2 consecutive reference entries fit together on a new page, move cleanly before splitting
+            if j > i + 1 and cur_y + ref_group_h > BOTTOM_LIMIT_PT and ref_group_h <= max_usable_h and pages_items[-1]:
+                pages_items.append([])
+                cur_y = TOP_Y_PT
 
-        # Keep headings paired with at least a couple lines of following content when near bottom
-        min_keep = est_h + (42.0 if db.kind in ("title", "heading", "subheading") else 0.0)
+        est_h = _estimate_block_height(db)
+
+        # Keep headings paired with the full next block (e.g. table/callout/first paragraph) when feasible
+        min_keep = est_h
+        if db.kind in ("title", "heading", "subheading"):
+            if block_aware and i + 1 < n_blocks:
+                nxt_h = _estimate_block_height(doc_blocks[i + 1])
+                pair_h = est_h + role_gaps.get(db.kind, 9.0) + min(nxt_h, 140.0)
+                min_keep = pair_h if pair_h <= max_usable_h else (est_h + 42.0)
+            else:
+                min_keep = est_h + 42.0
+
         if cur_y + min_keep > BOTTOM_LIMIT_PT and pages_items[-1]:
             pages_items.append([])
             cur_y = TOP_Y_PT
 
         pages_items[-1].append((db.kind, cur_y, cur_y + est_h, db))
         cur_y += est_h + role_gaps.get(db.kind, 7.5)
+        i += 1
 
     total_pages = len(pages_items)
     extracted_pages: list[ExtractedPage] = []

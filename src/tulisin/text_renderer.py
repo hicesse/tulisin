@@ -21,12 +21,17 @@ from tulisin.font_manager import (
 )
 from tulisin.models import BBox
 from tulisin.natural_text import (
+    PhysicsWritingState,
     TextOrientationPlanner,
     TextSpacingPlanner,
+    compute_punctuation_micro_variation,
+    derive_block_subseed,
     is_eligible_prose_word,
 )
 
 _TOKEN_RE = re.compile(r"\n|\S+|[^\S\n]+")
+_REF_TOKEN_RE = re.compile(r"^\[\d{1,3}\][.,:;!?]?$")
+_STEP_MARKER_RE = re.compile(r"^(?:[-*•◦]|(?:\d+|[a-zA-Z])[.)]|\([a-zA-Z0-9]\))$")
 
 
 @dataclass
@@ -302,7 +307,11 @@ class TextRenderer:
         baseline_y: float,
         rg: ResolvedGlyph,
         is_bold: bool,
+        *,
+        ink_fill: str | tuple[int, int, int] | None = None,
+        bullet_radius_scale: float = 1.0,
     ) -> None:
+        fill_col = self.ink_color if ink_fill is None else ink_fill
         y = baseline_y + rg.y_offset_px
         s = float(rg.size_px)
         if rg.original_char == "—" and rg.font_key == PRIMARY_FONT_KEY:
@@ -310,30 +319,30 @@ class TextRenderer:
             thickness = max(2.2, s * 0.085) + (0.8 if is_bold else 0.0)
             draw.line(
                 [(x + s * 0.06, stroke_y), (x + s * 0.80, stroke_y)],
-                fill=self.ink_color,
+                fill=fill_col,
                 width=int(round(thickness)),
             )
             return
         if rg.original_char == "•":
             cx = x + s * 0.22
             cy = y - s * 0.30
-            rad = max(3.2, s * 0.13)
-            draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=self.ink_color)
+            rad = max(3.2, s * 0.13) * bullet_radius_scale
+            draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=fill_col)
             return
         if rg.original_char == "◦":
             cx = x + s * 0.22
             cy = y - s * 0.30
-            rad = max(3.2, s * 0.13)
-            draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=self.ink_color, width=2)
+            rad = max(3.2, s * 0.13) * bullet_radius_scale
+            draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=fill_col, width=2)
             return
-        draw.text((x, y), rg.render_text, font=rg.font, fill=self.ink_color, anchor="ls")
+        draw.text((x, y), rg.render_text, font=rg.font, fill=fill_col, anchor="ls")
         if is_bold:
             off = self.config.font.bold_stroke_offset
             draw.text(
                 (x + off, y + off * 0.25),
                 rg.render_text,
                 font=rg.font,
-                fill=self.ink_color,
+                fill=fill_col,
                 anchor="ls",
             )
 
@@ -361,31 +370,40 @@ class TextRenderer:
         is_math: bool,
         *,
         max_slope_drift_px: float | None = None,
+        physics_state: PhysicsWritingState | None = None,
     ) -> float:
         hw = self.config.handwriting
         if not hw.enabled:
             return 0.0
+        ml = self.config.math_number_lock
+        lock_base = bool(is_math and ml.enabled and ml.lock_baseline)
+        u_row = max(0.0, min(1.0, rel_x / max(120.0, line_span_w)))
+        sag_y = (
+            physics_state.row_baseline_sag(u_row, is_protected=lock_base)
+            if physics_state is not None
+            else 0.0
+        )
         if max_slope_drift_px is None:
-            if is_math:
+            if lock_base:
                 # Never distort mathematical symbols; keep strictly steady
                 return rng.uniform(-0.12, 0.12)
             u = rel_x / max(320.0, line_span_w)
             wave_y = math.sin(phase + u * math.tau * hw.baseline_wave_frequency) * hw.baseline_variation
             micro_y = rng.uniform(-hw.micro_jitter, hw.micro_jitter) * hw.baseline_variation
             slope_y = max(-2.2, min(2.2, math.tan(line_slope_rad) * (rel_x - line_span_w * 0.35)))
-            return wave_y + micro_y + slope_y
+            return wave_y + micro_y + slope_y + sag_y
 
         # Pass 2 orientation path: follow coordinated line inclination drift smoothly
         slope_y = max(
             -max_slope_drift_px,
             min(max_slope_drift_px, math.tan(line_slope_rad) * (rel_x - line_span_w * 0.35)),
         )
-        if is_math:
+        if lock_base:
             return rng.uniform(-0.12, 0.12) + slope_y
         u = rel_x / max(320.0, line_span_w)
         wave_y = math.sin(phase + u * math.tau * hw.baseline_wave_frequency) * hw.baseline_variation
         micro_y = rng.uniform(-hw.micro_jitter, hw.micro_jitter) * hw.baseline_variation
-        return wave_y + micro_y + slope_y
+        return wave_y + micro_y + slope_y + sag_y
 
     def _draw_natural_word_strip(
         self,
@@ -408,9 +426,12 @@ class TextRenderer:
         char_angles: list[float] | None = None,
         char_spacing_mults: list[float] | None = None,
         max_slope_drift_px: float | None = None,
+        physics_state: PhysicsWritingState | None = None,
+        ink_rgba: tuple[int, int, int, int] = (0, 0, 0, 255),
     ) -> tuple[float, float, float]:
         """Render a plain word onto a tight RGBA strip with subtle rotation & width variation."""
         hw = self.config.handwriting
+        ss = max(1, min(2, int(self.config.rendering.text_supersample)))
         glyphs: list[tuple[ResolvedGlyph, bool, float, float, float]] = []
         cursor_x = 0.0
         has_char_rot = bool(char_angles and any(abs(a) > 0.005 for a in char_angles))
@@ -435,6 +456,7 @@ class TextRenderer:
                     rng,
                     is_math=False,
                     max_slope_drift_px=max_slope_drift_px,
+                    physics_state=physics_state,
                 )
                 baselines_out.append(jy)
                 if char_spacing_mults is not None and ch_idx < len(char_spacing_mults):
@@ -457,27 +479,42 @@ class TextRenderer:
         strip_h = max(14, int(math.ceil(base_size_px * 2.4)) + pad * 2)
         strip_baseline = pad + int(base_size_px * 1.25)
 
-        strip = Image.new("RGBA", (strip_w, strip_h), (255, 255, 255, 0))
+        draw_w = strip_w * ss
+        draw_h = strip_h * ss
+        draw_pad = pad * ss
+        draw_baseline = strip_baseline * ss
+        draw_sz = base_size_px * ss
+
+        strip = Image.new("RGBA", (draw_w, draw_h), (255, 255, 255, 0))
         sdraw = ImageDraw.Draw(strip)
         for rg, is_bold, gx, jy, c_ang in glyphs:
-            gy = strip_baseline + jy + rg.y_offset_px
+            if ss > 1:
+                rg_draw = self.font_manager.resolve_char(
+                    rg.original_char,
+                    draw_sz,
+                    font_key=font_key,
+                    record=False,
+                )
+            else:
+                rg_draw = rg
+            gy = draw_baseline + jy * ss + rg_draw.y_offset_px
             if has_char_rot and abs(c_ang) > 0.005:
                 # Render rotated glyph on padded RGBA tile around baseline-center pivot
-                g_adv = max(4.0, self._measure_glyph(rg, is_bold=is_bold))
-                g_pad = max(8, int(math.ceil(base_size_px * 0.55)))
+                g_adv = max(4.0, self._measure_glyph(rg_draw, is_bold=is_bold))
+                g_pad = max(8, int(math.ceil(draw_sz * 0.55)))
                 tile_w = max(12, int(math.ceil(g_adv)) + g_pad * 2)
-                tile_h = max(16, int(math.ceil(base_size_px * 2.2)) + g_pad * 2)
-                tile_baseline = g_pad + int(base_size_px * 1.2)
+                tile_h = max(16, int(math.ceil(draw_sz * 2.2)) + g_pad * 2)
+                tile_baseline = g_pad + int(draw_sz * 1.2)
                 tile = Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
                 tdraw = ImageDraw.Draw(tile)
-                tdraw.text((g_pad, tile_baseline), rg.render_text, font=rg.font, fill=(0, 0, 0, 255), anchor="ls")
+                tdraw.text((g_pad, tile_baseline), rg_draw.render_text, font=rg_draw.font, fill=ink_rgba, anchor="ls")
                 if is_bold:
-                    off = self.config.font.bold_stroke_offset
+                    off = self.config.font.bold_stroke_offset * ss
                     tdraw.text(
                         (g_pad + off, tile_baseline + off * 0.25),
-                        rg.render_text,
-                        font=rg.font,
-                        fill=(0, 0, 0, 255),
+                        rg_draw.render_text,
+                        font=rg_draw.font,
+                        fill=ink_rgba,
                         anchor="ls",
                     )
                 pivot = (g_pad + g_adv * 0.5, float(tile_baseline))
@@ -487,47 +524,57 @@ class TextRenderer:
                     expand=False,
                     center=pivot,
                 )
-                dest_x = int(round(pad + gx - g_pad))
+                dest_x = int(round(draw_pad + gx * ss - g_pad))
                 dest_y = int(round(gy - tile_baseline))
                 # Safe clip-aware alpha composite onto word strip
                 src_x0 = max(0, -dest_x)
                 src_y0 = max(0, -dest_y)
                 dst_x0 = max(0, dest_x)
                 dst_y0 = max(0, dest_y)
-                src_x1 = min(tile_w, strip_w - dest_x)
-                src_y1 = min(tile_h, strip_h - dest_y)
+                src_x1 = min(tile_w, draw_w - dest_x)
+                src_y1 = min(tile_h, draw_h - dest_y)
                 if src_x1 > src_x0 and src_y1 > src_y0:
                     patch = tile.crop((src_x0, src_y0, src_x1, src_y1))
                     strip.alpha_composite(patch, (dst_x0, dst_y0))
             else:
-                sdraw.text((pad + gx, gy), rg.render_text, font=rg.font, fill=(0, 0, 0, 255), anchor="ls")
+                sdraw.text((draw_pad + gx * ss, gy), rg_draw.render_text, font=rg_draw.font, fill=ink_rgba, anchor="ls")
                 if is_bold:
-                    off = self.config.font.bold_stroke_offset
+                    off = self.config.font.bold_stroke_offset * ss
                     sdraw.text(
-                        (pad + gx + off, gy + off * 0.25),
-                        rg.render_text,
-                        font=rg.font,
-                        fill=(0, 0, 0, 255),
+                        (draw_pad + gx * ss + off, gy + off * 0.25),
+                        rg_draw.render_text,
+                        font=rg_draw.font,
+                        fill=ink_rgba,
                         anchor="ls",
                     )
 
         # Subtle natural character/word width variation (e.g. ±2.5%)
         scaled_cursor_x = cursor_x
         scaled_pad = pad
+        target_w = strip_w
         if abs(width_scale - 1.0) > 0.002:
-            new_w = max(8, int(round(strip_w * width_scale)))
-            strip = strip.resize((new_w, strip_h), Image.Resampling.BICUBIC)
+            target_w = max(8, int(round(strip_w * width_scale)))
+            if ss == 1:
+                strip = strip.resize((target_w, strip_h), Image.Resampling.BICUBIC)
+                strip_w = target_w
             scaled_cursor_x = cursor_x * width_scale
             scaled_pad = int(round(pad * width_scale))
-            strip_w = new_w
 
         if abs(angle_deg) > 0.005:
             strip = strip.rotate(
                 angle_deg,
                 resample=Image.Resampling.BICUBIC,
                 expand=False,
-                center=(strip_w / 2.0, strip_baseline),
+                center=(strip.width / 2.0, draw_baseline),
             )
+
+        if ss > 1:
+            strip = strip.resize((target_w, strip_h), Image.Resampling.LANCZOS)
+            if self.config.rendering.soft_luminance_clamp:
+                r_ch, g_ch, b_ch, a_ch = strip.split()
+                a_lut = [min(255, int(round(((i / 255.0) ** 0.85) * 255.0))) for i in range(256)]
+                a_ch = a_ch.point(a_lut)
+                strip = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
 
         paste_x = int(round(x - scaled_pad))
         paste_y = int(round(baseline_y - strip_baseline))
@@ -557,10 +604,37 @@ class TextRenderer:
         font_key_override: str | None = None,
         orientation_planner: TextOrientationPlanner | None = None,
         spacing_planner: TextSpacingPlanner | None = None,
+        physics_state: PhysicsWritingState | None = None,
+        block_subseed_key: str | None = None,
+        page_number: int = 1,
+        first_line_indent_px: float = 0.0,
+        allow_punctuation_micro: bool | None = None,
     ) -> RenderTextResult:
         """Wrap and draw styled runs onto canvas with controlled natural handwriting variations."""
+        phys_cfg = self.config.natural_physics
+        hl_cfg = self.config.human_layout
+        use_punct_micro = (
+            bool(hl_cfg.enabled and hl_cfg.punctuation_micro_variation)
+            if allow_punctuation_micro is None
+            else bool(allow_punctuation_micro)
+        )
+        if phys_cfg.enabled and phys_cfg.per_block_subseed and block_subseed_key:
+            rng = random.Random(
+                derive_block_subseed(self.config.handwriting.random_seed, page_number, block_subseed_key)
+            )
+        if physics_state is None and phys_cfg.enabled:
+            physics_state = PhysicsWritingState(
+                phys_cfg,
+                page_number=page_number,
+                cross_page_fatigue=bool(hl_cfg.enabled and hl_cfg.cross_page_fatigue),
+                cross_page_fatigue_cap=hl_cfg.cross_page_fatigue_cap,
+            )
+        if physics_state is not None:
+            physics_state.reset_paragraph()
+
         ori_cfg = self.config.natural_orientation
         sp_cfg = self.config.natural_spacing
+        ml_cfg = self.config.math_number_lock
         is_table_role = role.startswith("table")
         use_ori = ori_cfg.enabled
         use_sp = sp_cfg.enabled and (not is_table_role or sp_cfg.apply_to_tables)
@@ -574,9 +648,12 @@ class TextRenderer:
             mult *= 1.03
         base_line_h = size_px * mult
 
+        eff_indent = max(0.0, float(first_line_indent_px)) if align == "left" else 0.0
+        wrap_width_px = max(60.0, max_width_px - eff_indent) if eff_indent > 0.0 else max_width_px
+
         if use_pass2:
             wrapped_lines = self.wrap_runs(
-                runs, max_width_px, size_px, apply_spacing_headroom=use_sp
+                runs, wrap_width_px, size_px, apply_spacing_headroom=use_sp
             )
             ori_pl = (
                 orientation_planner
@@ -597,7 +674,7 @@ class TextRenderer:
             if sp_pl is not None:
                 sp_pl.reset_paragraph_drift()
         else:
-            wrapped_lines = self.wrap_runs(runs, max_width_px, size_px)
+            wrapped_lines = self.wrap_runs(runs, wrap_width_px, size_px)
             ori_pl = None
             sp_pl = None
 
@@ -647,7 +724,11 @@ class TextRenderer:
                 # Explicit blank line gap preserved from "\n\n"
                 cur_top += base_line_h * 0.55
                 rendered_line_texts.append("")
+                if physics_state is not None:
+                    physics_state.reset_paragraph()
                 continue
+
+            page_progress = max(0.0, min(1.0, cur_top / max(1.0, float(self.config.page.height))))
 
             line_text_str = "".join(r.text for r in line_runs)
             line_has_math = is_protected_math_or_code(line_text_str) or any(
@@ -702,7 +783,7 @@ class TextRenderer:
             elif align == "center":
                 cursor_x = x + max(0.0, (max_width_px - line_plain_w) * 0.5)
             else:
-                cursor_x = x + line_x_jitter
+                cursor_x = x + line_x_jitter + (eff_indent if line_idx == 0 else 0.0)
 
             phase = rng.uniform(0.0, math.tau) if hw.enabled else 0.0
             rhythm_phase = rng.uniform(0.0, math.tau) if hw.enabled else 0.0
@@ -775,7 +856,17 @@ class TextRenderer:
                             if prev_effective_font_key == "caveat":
                                 extra_pad_px = size_px * 0.10
                         applied_word_spacing_mults.append(w_mult)
-                        cursor_x += max(3.0, adv * w_mult + extra_pad_px)
+                        line_prog = max(0.0, min(1.0, (cursor_x - line_start_x) / max(120.0, max_width_px)))
+                        fat_w_mult = (
+                            physics_state.fatigue_word_spacing_mult(
+                                line_prog,
+                                page_progress,
+                                is_protected=(is_critical or role == "math" or align == "right" or is_table_role),
+                            )
+                            if physics_state is not None
+                            else 1.0
+                        )
+                        cursor_x += max(3.0, adv * w_mult * fat_w_mult + extra_pad_px)
                     elif hw.enabled and align != "right":
                         rhythm_w = math.sin(rhythm_phase + word_idx * 0.7) * (hw.word_spacing_variation * 0.35)
                         w_jitter = rng.uniform(-hw.word_spacing_variation * 0.65, hw.word_spacing_variation * 0.65)
@@ -783,7 +874,17 @@ class TextRenderer:
                         if is_critical:
                             w_jitter *= 0.4
                             rhythm_w *= 0.4
-                        cursor_x += max(3.0, adv + w_jitter + rhythm_w)
+                        line_prog = max(0.0, min(1.0, (cursor_x - line_start_x) / max(120.0, max_width_px)))
+                        fat_w_mult = (
+                            physics_state.fatigue_word_spacing_mult(
+                                line_prog,
+                                page_progress,
+                                is_protected=(is_critical or role == "math" or is_table_role),
+                            )
+                            if physics_state is not None
+                            else 1.0
+                        )
+                        cursor_x += max(3.0, (adv + w_jitter + rhythm_w) * fat_w_mult)
                     else:
                         cursor_x += adv
                     continue
@@ -815,13 +916,14 @@ class TextRenderer:
 
                 # Word-level rotation strictly bounded by category max (0.0 for math/critical/non-plain)
                 char_angles_word: list[float] | None = None
+                rot_token_protected = token_protected and (not ml_cfg.enabled or ml_cfg.lock_rotation)
                 if ori_pl is not None:
                     word_angle, char_angles_word = ori_pl.plan_word_and_char_rotations(
                         seg,
                         line_slope_deg,
                         is_critical=is_critical,
                         allow_rotation=allow_rotation,
-                        token_protected=token_protected,
+                        token_protected=rot_token_protected,
                     )
                     applied_word_rotations.append(word_angle)
                     applied_char_rotations.extend(char_angles_word)
@@ -837,12 +939,13 @@ class TextRenderer:
                     for sr in seg:
                         sr_script = sr.is_subscript or sr.is_superscript
                         for ch in sr.text:
+                            sp_math_lock = bool(ml_cfg.enabled and ml_cfg.lock_spacing)
                             ch_prot = (
-                                token_protected
+                                (token_protected and sp_math_lock)
                                 or is_critical
                                 or align == "right"
                                 or sr_script
-                                or ch.isdigit()
+                                or (ch.isdigit() and sp_math_lock)
                                 or (not ch.isascii())
                             )
                             cm = sp_pl.next_char_mult(is_protected=ch_prot)
@@ -867,6 +970,15 @@ class TextRenderer:
                     (safe_plain and (abs(word_angle) > 0.005 or abs(width_scale - 1.0) > 0.002))
                     or (ori_eligible_word and (abs(word_angle) > 0.005 or has_any_char_rot))
                 )
+                line_prog_word = max(0.0, min(1.0, (cursor_x - line_start_x) / max(120.0, max_width_px)))
+                seg_ink_protected = bool(token_protected or is_critical or is_table_role or role == "math")
+                seg_ink_rgb = (
+                    physics_state.fatigue_ink_rgb(
+                        self.ink_color, line_prog_word, page_progress, is_protected=seg_ink_protected
+                    )
+                    if physics_state is not None
+                    else (0, 0, 0)
+                )
                 if use_strip:
                     new_x, top_b, bot_b = self._draw_natural_word_strip(
                         canvas,
@@ -887,6 +999,8 @@ class TextRenderer:
                         char_angles=char_angles_word,
                         char_spacing_mults=char_mults_word,
                         max_slope_drift_px=max_slope_drift_px,
+                        physics_state=physics_state,
+                        ink_rgba=(seg_ink_rgb[0], seg_ink_rgb[1], seg_ink_rgb[2], 255),
                     )
                     cursor_x = new_x
                     min_y = min(min_y, top_b)
@@ -894,6 +1008,8 @@ class TextRenderer:
                 else:
                     prev_was_sub = False
                     ch_cursor_idx = 0
+                    is_lead_marker = (word_idx == 1 and bool(_STEP_MARKER_RE.match(seg_text)))
+                    is_ref_tok = bool(_REF_TOKEN_RE.match(seg_text))
                     for sr in seg:
                         for ch in sr.text:
                             if prev_was_sub and ch == ".":
@@ -915,8 +1031,30 @@ class TextRenderer:
                                 rng,
                                 is_math=rg.is_math_symbol or ch.isdigit() or token_protected,
                                 max_slope_drift_px=max_slope_drift_px,
+                                physics_state=physics_state,
                             )
                             applied_baselines.append(jy)
+                            p_dx, p_dy, b_rad_scale = (0.0, 0.0, 1.0)
+                            if use_punct_micro and not is_critical and role != "math":
+                                # Protect digits, math operators, and non-marker math tokens strictly
+                                ch_is_math_locked = (
+                                    ch.isdigit()
+                                    or sr.is_subscript
+                                    or sr.is_superscript
+                                    or (
+                                        token_protected
+                                        and not is_ref_tok
+                                        and not is_lead_marker
+                                    )
+                                )
+                                is_marker_ch = is_lead_marker and (not ch.isdigit())
+                                p_dx, p_dy, b_rad_scale = compute_punctuation_micro_variation(
+                                    ch,
+                                    rng,
+                                    is_list_marker=is_marker_ch,
+                                    is_ref_bracket=(is_ref_tok and ch in "[]"),
+                                    is_protected_math=ch_is_math_locked,
+                                )
                             if char_mults_word is not None and ch_cursor_idx < len(char_mults_word):
                                 step = max(adv * 0.84, adv * char_mults_word[ch_cursor_idx])
                             elif (
@@ -939,7 +1077,13 @@ class TextRenderer:
                                 step = adv
 
                             self._draw_glyph_baseline(
-                                draw, cursor_x, baseline_y + jy, rg, sr.is_bold
+                                draw,
+                                cursor_x + p_dx,
+                                baseline_y + jy + p_dy,
+                                rg,
+                                sr.is_bold,
+                                ink_fill=(seg_ink_rgb if physics_state is not None else None),
+                                bullet_radius_scale=b_rad_scale,
                             )
                             cursor_x += max(1.0, step)
                             prev_was_sub = sr.is_subscript or (ch in SUBSCRIPT_MAP) or (rg.font_source == "primary_sub")
@@ -974,6 +1118,8 @@ class TextRenderer:
                 cur_top += eff_line_h
             else:
                 cur_top += base_line_h
+            if physics_state is not None:
+                physics_state.advance_line()
 
         if max_y is not None and max_bottom > max_y + 4.0:
             overflowed_y = True

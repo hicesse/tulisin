@@ -14,6 +14,31 @@ font:
   # Existing system math/Unicode fallback fonts are auto-discovered across Linux, macOS, and Windows.
   # You may add custom absolute font paths here.
   fallback_fonts: []
+  # Per-font optical scale & vertical offset (as ratio of font size) for math/Unicode fallbacks.
+  # NotoSansMath and DejaVuSans align within <=1px at 0.94 / 0.0 (verified empirically).
+  fallback_metrics:
+    notosansmath:
+      optical_scale: 0.94
+      y_offset_ratio: 0.0
+    dejavusans:
+      optical_scale: 0.94
+      y_offset_ratio: 0.0
+    notosanssymbols-:
+      optical_scale: 0.94
+      y_offset_ratio: 0.0
+    notosanssymbols2:
+      optical_scale: 0.78
+      y_offset_ratio: 0.0
+    stixtwomath:
+      optical_scale: 0.96
+      y_offset_ratio: 0.0
+    cambria:
+      optical_scale: 0.96
+      y_offset_ratio: 0.0
+    seguisym:
+      optical_scale: 0.92
+      y_offset_ratio: 0.0
+  auto_normalize_fallbacks: false
 
 secondary_fonts:
   enabled: true
@@ -78,6 +103,15 @@ rendering:
   table_cell_padding_y: 15
   table_overrides_path: null
   max_diagram_primitives: 200
+  # Opt-in anti-aliasing & copy-guide flags (default values preserve exact baseline output)
+  diagram_supersample: 1
+  text_supersample: 1
+  soft_luminance_clamp: false
+  trace_opacity: 1.0
+  ghost_mode: false
+  ghost_color: "#8FA8C8"
+  block_aware_pagination: true
+  grayscale_pdf: false
 
 natural_diagram_mode:
   enabled: true
@@ -125,6 +159,41 @@ natural_font_consistency:
   lock_tables: true
   lock_references: true
   preferred_font: architects_daughter
+
+math_number_lock:
+  enabled: true
+  lock_rotation: true
+  lock_spacing: true
+  lock_baseline: true
+
+# Opt-in controlled physics-based realism (enable via --physics or set enabled: true)
+natural_physics:
+  enabled: false
+  baseline_sag_px: 1.6
+  fatigue_enabled: true
+  fatigue_word_spacing_decay: 0.05
+  fatigue_ink_pressure_fade: 0.08
+  per_block_subseed: true
+  table_ref_micro_variation: true
+  diagram_cohesion: true
+
+# Opt-in Stage-2 human-like realism (enable via --human-like / --margin-drift-mm or set enabled: true)
+human_layout:
+  enabled: false
+  margin_drift_mm: 1.2
+  paragraph_lead_in_mm: 1.5
+  punctuation_micro_variation: true
+  directional_graph_stroke: true
+  cross_page_fatigue: true
+  cross_page_fatigue_cap: 0.35
+
+# Opt-in separate vector diagram exports (SVG / PDF)
+diagram_export:
+  export_svg: false
+  export_pdf: false
+  include_grid: false
+  grid_step_pt: 20.0
+  include_node_indices: false
 
 header_footer_cleanup:
   enabled: false

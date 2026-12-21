@@ -44,6 +44,29 @@ def discover_fallback_fonts(configured: list[str] | None = None) -> list[str]:
 
 
 @dataclass
+class FallbackFontMetricSpec:
+    optical_scale: float = 0.94
+    y_offset_ratio: float = 0.0
+
+
+def _default_fallback_metrics() -> dict[str, FallbackFontMetricSpec]:
+    """Calibrated per-font optical scale & vertical offset ratios relative to Architects Daughter.
+
+    Empirically verified on 32px baselines: NotoSansMath and DejaVuSans already align within
+    <= 1px at optical_scale=0.94 and y_offset_ratio=0.0, so their offsets are intentionally 0.0.
+    """
+    return {
+        "notosansmath": FallbackFontMetricSpec(optical_scale=0.94, y_offset_ratio=0.0),
+        "dejavusans": FallbackFontMetricSpec(optical_scale=0.94, y_offset_ratio=0.0),
+        "notosanssymbols-": FallbackFontMetricSpec(optical_scale=0.94, y_offset_ratio=0.0),
+        "notosanssymbols2": FallbackFontMetricSpec(optical_scale=0.78, y_offset_ratio=0.0),
+        "stixtwomath": FallbackFontMetricSpec(optical_scale=0.96, y_offset_ratio=0.0),
+        "cambria": FallbackFontMetricSpec(optical_scale=0.96, y_offset_ratio=0.0),
+        "seguisym": FallbackFontMetricSpec(optical_scale=0.92, y_offset_ratio=0.0),
+    }
+
+
+@dataclass
 class FontConfig:
     family: str = "Architects Daughter"
     path: str = "assets/fonts/ArchitectsDaughter-Regular.ttf"
@@ -58,6 +81,8 @@ class FontConfig:
     max_size: int = 62
     bold_stroke_offset: float = 0.65
     fallback_fonts: list[str] = field(default_factory=lambda: list(DEFAULT_SYSTEM_FALLBACK_FONTS))
+    fallback_metrics: dict[str, FallbackFontMetricSpec] = field(default_factory=_default_fallback_metrics)
+    auto_normalize_fallbacks: bool = False
 
 
 @dataclass
@@ -154,6 +179,65 @@ class RenderingConfig:
     table_cell_padding_y: int = 15
     table_overrides_path: str | None = None
     max_diagram_primitives: int = 200
+    # Opt-in Module 1 (Anti-aliasing & Sharpness)
+    diagram_supersample: int = 1  # 1 = default baseline; 2 = 2x LANCZOS supersampling
+    text_supersample: int = 1     # 1 = default baseline (recommended); 2 = opt-in tile supersampling
+    soft_luminance_clamp: bool = False
+    # Opt-in Module 4 (Copy/Tracing guide mode)
+    trace_opacity: float = 1.0    # 0.05..1.0; < 1.0 fades ink for paper tracing
+    ghost_mode: bool = False      # Light blue-gray guide layer for manual copying
+    ghost_color: str = "#8FA8C8"
+    # Opt-in Module 5 (Layout & PDF compactness)
+    block_aware_pagination: bool = True
+    grayscale_pdf: bool = False
+
+
+@dataclass
+class MathNumberLockConfig:
+    """Separates rotation/spacing/baseline stability for numbers, indices, and math operators from prose tilt."""
+
+    enabled: bool = True
+    lock_rotation: bool = True
+    lock_spacing: bool = True
+    lock_baseline: bool = True
+
+
+@dataclass
+class NaturalPhysicsConfig:
+    """Opt-in controlled physics-based handwriting realism (disabled by default to preserve preset baselines)."""
+
+    enabled: bool = False
+    baseline_sag_px: float = 1.6
+    fatigue_enabled: bool = True
+    fatigue_word_spacing_decay: float = 0.05
+    fatigue_ink_pressure_fade: float = 0.08
+    per_block_subseed: bool = True
+    table_ref_micro_variation: bool = True
+    diagram_cohesion: bool = True
+
+
+@dataclass
+class HumanLayoutConfig:
+    """Opt-in Stage-2 human-like layout, punctuation, directional stroke, and cross-page fatigue controls."""
+
+    enabled: bool = False
+    margin_drift_mm: float = 1.2
+    paragraph_lead_in_mm: float = 1.5
+    punctuation_micro_variation: bool = True
+    directional_graph_stroke: bool = True
+    cross_page_fatigue: bool = True
+    cross_page_fatigue_cap: float = 0.35
+
+
+@dataclass
+class DiagramExportConfig:
+    """Opt-in separate vector diagram export (SVG/PDF) with optional grid and node indices."""
+
+    export_svg: bool = False
+    export_pdf: bool = False
+    include_grid: bool = False
+    grid_step_pt: float = 20.0
+    include_node_indices: bool = False
 
 
 @dataclass
@@ -243,6 +327,10 @@ class AppConfig:
     natural_orientation: NaturalOrientationConfig = field(default_factory=NaturalOrientationConfig)
     natural_spacing: NaturalSpacingConfig = field(default_factory=NaturalSpacingConfig)
     natural_font_consistency: NaturalFontConsistencyConfig = field(default_factory=NaturalFontConsistencyConfig)
+    math_number_lock: MathNumberLockConfig = field(default_factory=MathNumberLockConfig)
+    natural_physics: NaturalPhysicsConfig = field(default_factory=NaturalPhysicsConfig)
+    human_layout: HumanLayoutConfig = field(default_factory=HumanLayoutConfig)
+    diagram_export: DiagramExportConfig = field(default_factory=DiagramExportConfig)
     header_footer_cleanup: HeaderFooterCleanupConfig = field(default_factory=HeaderFooterCleanupConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
     base_dir: Path = field(default_factory=Path.cwd)
@@ -359,6 +447,19 @@ def _parse_secondary_fonts(raw: dict[str, Any] | None) -> SecondaryFontsConfig:
     return cfg
 
 
+def _parse_fallback_metrics(raw: dict[str, Any] | None) -> dict[str, FallbackFontMetricSpec]:
+    metrics = _default_fallback_metrics()
+    if not raw or not isinstance(raw, dict):
+        return metrics
+    for key, spec in raw.items():
+        if isinstance(spec, dict):
+            metrics[str(key).strip().lower()] = FallbackFontMetricSpec(
+                optical_scale=float(spec.get("optical_scale", 0.94)),
+                y_offset_ratio=float(spec.get("y_offset_ratio", 0.0)),
+            )
+    return metrics
+
+
 def load_config(config_path: str | Path | None = None) -> AppConfig:
     """Load YAML configuration, falling back to package defaults if omitted."""
     if config_path is None:
@@ -383,6 +484,9 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     font_raw = dict(raw.get("font") or {})
     if "fallback_fonts" in font_raw and isinstance(font_raw["fallback_fonts"], list):
         font_raw["fallback_fonts"] = [str(p) for p in font_raw["fallback_fonts"]]
+    fb_metrics_raw = font_raw.pop("fallback_metrics", None)
+    font_cfg = _merge_dataclass(FontConfig, font_raw)
+    font_cfg.fallback_metrics = _parse_fallback_metrics(fb_metrics_raw)
 
     hf_raw = dict(raw.get("header_footer_cleanup") or {})
     if "header_patterns" in hf_raw and hf_raw["header_patterns"] is not None:
@@ -391,7 +495,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         hf_raw["footer_patterns"] = [str(p) for p in hf_raw["footer_patterns"]]
 
     return AppConfig(
-        font=_merge_dataclass(FontConfig, font_raw),
+        font=font_cfg,
         secondary_fonts=_parse_secondary_fonts(raw.get("secondary_fonts")),
         rotation=_merge_dataclass(RotationConfig, raw.get("rotation")),
         page=page_cfg,
@@ -401,6 +505,10 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         natural_orientation=_merge_dataclass(NaturalOrientationConfig, raw.get("natural_orientation")),
         natural_spacing=_merge_dataclass(NaturalSpacingConfig, raw.get("natural_spacing")),
         natural_font_consistency=_merge_dataclass(NaturalFontConsistencyConfig, raw.get("natural_font_consistency")),
+        math_number_lock=_merge_dataclass(MathNumberLockConfig, raw.get("math_number_lock")),
+        natural_physics=_merge_dataclass(NaturalPhysicsConfig, raw.get("natural_physics")),
+        human_layout=_merge_dataclass(HumanLayoutConfig, raw.get("human_layout")),
+        diagram_export=_merge_dataclass(DiagramExportConfig, raw.get("diagram_export")),
         header_footer_cleanup=_merge_dataclass(HeaderFooterCleanupConfig, hf_raw),
         paths=_merge_dataclass(PathsConfig, raw.get("paths")),
         base_dir=path.parent,

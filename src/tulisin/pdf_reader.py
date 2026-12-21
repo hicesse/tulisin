@@ -93,7 +93,7 @@ class PDFReader:
 
         raw_tables: list[dict[str, Any]] = []
         table_finder = page.find_tables()
-        for t_idx, tbl in enumerate(table_finder.tables):
+        for t_idx, tbl in enumerate(getattr(table_finder, "tables", None) or []):
             rows_meta: list[list[dict[str, Any]]] = []
             extracted_rows = tbl.extract()
             for r_idx, row_obj in enumerate(tbl.rows):

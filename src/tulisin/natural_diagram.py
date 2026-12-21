@@ -1133,6 +1133,64 @@ def compute_natural_diagram_transform(
 # ---------------------------------------------------------------------------
 
 
+def directional_nib_factor(
+    dx: float,
+    dy: float,
+    *,
+    nib_angle_deg: float = 35.0,
+    strength: float = 0.14,
+) -> float:
+    """Return bounded directional pen-nib thickness multiplier in [0.90, 1.15] for stroke vector (dx, dy).
+
+    Shared by both raster (`natural_diagram.py`) and vector (`vector_exporter.py`) renderers so
+    A4 PNG and standalone SVG/PDF stroke weights stay visually synchronized.
+    """
+    if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+        return 1.0
+    theta = math.atan2(dy, dx)
+    nib_rad = math.radians(nib_angle_deg)
+    perp = abs(math.sin(theta - nib_rad))
+    factor = 1.0 + strength * (perp * 1.65 - 0.65)
+    return max(0.88, min(1.16, factor))
+
+
+def _apply_directional_ribbon_modulation(
+    pts: list[tuple[float, float]],
+    half_widths: list[float],
+    *,
+    junction_boost: bool = True,
+) -> list[float]:
+    """Modulate ribbon half-widths by local stroke direction, polyline bend angle, and junction landing."""
+    n = len(pts)
+    if n < 2 or len(half_widths) != n:
+        return half_widths
+    out: list[float] = []
+    for i in range(n):
+        if i == 0:
+            tx, ty = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+            turn_boost = 1.0
+        elif i == n - 1:
+            tx, ty = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+            turn_boost = 1.0
+        else:
+            v1x, v1y = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+            v2x, v2y = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+            tx, ty = v1x + v2x, v1y + v2y
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 > 1e-5 and l2 > 1e-5:
+                cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                turn_rad = math.acos(cos_a)
+                turn_boost = 1.0 + 0.10 * min(1.0, turn_rad / 1.1)
+            else:
+                turn_boost = 1.0
+        dir_mult = directional_nib_factor(tx, ty)
+        t = i / max(1, n - 1)
+        end_dist = min(t, 1.0 - t)
+        junc_mult = (1.0 + 0.06 * math.exp(-((end_dist / 0.09) ** 2))) if junction_boost else 1.0
+        out.append(max(0.50, half_widths[i] * min(1.22, dir_mult * turn_boost * junc_mult)))
+    return out
+
+
 def _draw_variable_ribbon(
     draw: ImageDraw.ImageDraw,
     center_pts: list[tuple[float, float]],
@@ -1656,6 +1714,7 @@ def draw_natural_circle(
     highlighted: bool = False,
     ink: str = INK_BLACK,
     concentric_stats_out: list[ConcentricStrokeStats] | None = None,
+    directional_stroke: bool = False,
 ) -> None:
     """Draw a hand-drawn organic circle/ellipse (or filled ink pointer dot when rx < 16 px)."""
     cx, cy = center
@@ -1689,6 +1748,9 @@ def draw_natural_circle(
         )
         if fill_white:
             draw.polygon(outer_closed, fill=BG_WHITE)
+        if directional_stroke:
+            outer_hw = _apply_directional_ribbon_modulation(outer_stroke, outer_hw, junction_boost=False)
+            inner_hw = _apply_directional_ribbon_modulation(inner_stroke, inner_hw, junction_boost=False)
         _draw_variable_ribbon(draw, outer_stroke, outer_hw, ink=ink)
         _draw_variable_ribbon(draw, inner_stroke, inner_hw, ink=ink)
         if concentric_stats_out is not None:
@@ -1719,6 +1781,8 @@ def draw_natural_circle(
         taper = 0.78 + 0.22 * math.sin(math.pi * min(1.0, max(0.0, t))) ** 0.45
         half_widths.append(max(0.6, base_half * pressure * taper))
 
+    if directional_stroke:
+        half_widths = _apply_directional_ribbon_modulation(stroke_pts, half_widths, junction_boost=False)
     _draw_variable_ribbon(draw, stroke_pts, half_widths, ink=ink)
 
     if highlighted and rx > 12.0 and ry > 12.0:
@@ -1733,6 +1797,8 @@ def draw_natural_circle(
             p = max(0.85, min(1.12, p))
             taper = 0.78 + 0.22 * math.sin(math.pi * t) ** 0.45
             in_hw.append(max(0.55, in_base_half * p * taper))
+        if directional_stroke:
+            in_hw = _apply_directional_ribbon_modulation(inner_pts, in_hw, junction_boost=False)
         _draw_variable_ribbon(draw, inner_pts, in_hw, ink=ink)
 
 
@@ -1791,6 +1857,7 @@ def draw_natural_line(
     cfg: NaturalDiagramModeConfig,
     width: float = 3.4,
     ink: str = INK_BLACK,
+    directional_stroke: bool = False,
 ) -> None:
     """Draw a variable-thickness organic hand-drawn line with exact locked endpoints."""
     pts = _bowed_line_samples(p1, p2, rng, cfg.line_wobble, step_px=12.0)
@@ -1808,6 +1875,8 @@ def draw_natural_line(
         pressure = 1.0 + svar * 0.78 * math.sin(pp + t * math.pi * pf) + rng.uniform(-svar * 0.15, svar * 0.15)
         taper = 0.80 + 0.20 * math.sqrt(env) if env > 0 else 0.80
         half_widths.append(max(0.55, base_half * pressure * taper))
+    if directional_stroke:
+        half_widths = _apply_directional_ribbon_modulation(pts, half_widths, junction_boost=True)
     _draw_variable_ribbon(draw, pts, half_widths, ink=ink)
 
 
@@ -1818,12 +1887,13 @@ def draw_natural_polyline(
     cfg: NaturalDiagramModeConfig,
     width: float = 3.4,
     ink: str = INK_BLACK,
+    directional_stroke: bool = False,
 ) -> None:
     """Draw a smooth variable-thickness organic polyline with exact locked start/end points."""
     if len(pts) < 2:
         return
     if len(pts) == 2:
-        draw_natural_line(draw, pts[0], pts[1], rng, cfg, width=width, ink=ink)
+        draw_natural_line(draw, pts[0], pts[1], rng, cfg, width=width, ink=ink, directional_stroke=directional_stroke)
         return
 
     # Cumulative arc length for smooth wobble scaling
@@ -1866,6 +1936,8 @@ def draw_natural_polyline(
         pressure = 1.0 + 0.16 * math.sin(pp + t * math.pi * pf) + rng.uniform(-0.025, 0.025)
         pressure = max(0.82, min(1.18, pressure))
         half_widths.append(max(0.55, base_half * pressure))
+    if directional_stroke:
+        half_widths = _apply_directional_ribbon_modulation(out, half_widths, junction_boost=True)
     _draw_variable_ribbon(draw, out, half_widths, ink=ink)
 
 
@@ -1961,6 +2033,7 @@ def draw_natural_dashed_polyline(
     gap_lengths_out: list[float] | None = None,
     ink: str = INK_BLACK,
     knockout_zones: list[tuple[float, float, float, float]] | None = None,
+    directional_stroke: bool = False,
 ) -> None:
     """Draw a hand-drawn dashed path with natural non-uniform dash/gap lengths and pen-lift taper."""
     if len(pts) < 2:
@@ -2026,6 +2099,8 @@ def draw_natural_dashed_polyline(
                 dash_pts.append((bp[0] + nx * off, bp[1] + ny * off))
                 taper = 0.72 + 0.28 * math.sin(math.pi * st) ** 0.5
                 dash_hw.append(max(0.5, base_half * dash_press * taper))
+            if directional_stroke:
+                dash_hw = _apply_directional_ribbon_modulation(dash_pts, dash_hw, junction_boost=False)
             if knockout_zones:
                 for sub_pts, sub_hw in _clip_dash_to_knockout_zones(
                     dash_pts, dash_hw, knockout_zones, min_subseg_len=6.0

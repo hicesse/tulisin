@@ -182,10 +182,11 @@ def parse_docx_to_pages(
     docx_path: str | Path,
     *,
     page_numbers: bool = True,
+    block_aware: bool = True,
 ) -> tuple[list[ExtractedPage], list[PageLayout]]:
     """Parse a .docx file directly into paginated A4 ExtractedPage/PageLayout pairs."""
     blocks = parse_docx_to_blocks(docx_path)
-    return paginate_doc_blocks(blocks, page_numbers=page_numbers)
+    return paginate_doc_blocks(blocks, page_numbers=page_numbers, block_aware=block_aware)
 
 
 def convert_via_libreoffice(input_path: str | Path, output_dir: str | Path) -> Path:

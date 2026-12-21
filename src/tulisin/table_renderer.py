@@ -180,6 +180,8 @@ class TableRenderer:
         max_y_px: float | None = None,
         orientation_planner=None,
         spacing_planner=None,
+        physics_state=None,
+        page_number: int = 1,
     ) -> TableRenderResult:
         draw = ImageDraw.Draw(canvas)
         ink = self.config.page.ink
@@ -461,6 +463,14 @@ class TableRenderer:
                     cell_allow_sec = not is_critical_cell
                     cell_font_override = None
 
+                phys_cfg = self.config.natural_physics
+                hl_cfg = self.config.human_layout
+                use_cell_subseed = bool(
+                    phys_cfg.enabled and phys_cfg.table_ref_micro_variation and not is_critical_cell
+                )
+                use_cell_punct = bool(
+                    hl_cfg.enabled and hl_cfg.punctuation_micro_variation and not is_critical_cell
+                )
                 res = self.text_renderer.render_runs(
                     canvas,
                     runs,
@@ -480,6 +490,10 @@ class TableRenderer:
                     font_key_override=cell_font_override,
                     orientation_planner=orientation_planner,
                     spacing_planner=spacing_planner,
+                    physics_state=(physics_state if use_cell_subseed else None),
+                    block_subseed_key=(f"tbl_{table.table_id}_r{r_idx}_c{c_idx}" if use_cell_subseed else None),
+                    page_number=page_number,
+                    allow_punctuation_micro=use_cell_punct,
                 )
                 applied_char_rotations.extend(res.applied_char_rotations)
                 applied_word_rotations.extend(res.applied_word_rotations)

@@ -282,6 +282,11 @@ class PageQualityReport:
     rendering_status: str  # SUCCESS | WARNING | FAILED
     font_distribution: dict[str, dict[str, Any]] = field(default_factory=dict)
     rendering_mode: str = "natural"
+    knockout_clipping_warnings: list[str] = field(default_factory=list)
+    orphan_reference_warnings: list[str] = field(default_factory=list)
+    diagram_label_mismatch_warnings: list[str] = field(default_factory=list)
+    ink_density_warnings: list[str] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
     disclaimer: str = (
         "Automated rendering checks verify layout/glyph metrics only; "
         "they do NOT verify semantic accuracy or replace independent visual review."
