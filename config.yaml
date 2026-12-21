@@ -1,0 +1,143 @@
+font:
+  family: Architects Daughter
+  path: assets/fonts/ArchitectsDaughter-Regular.ttf
+  body_size: 28
+  heading_size: 35
+  table_size: 25
+  title_size: 52
+  eyebrow_size: 24
+  footer_size: 23
+  size_scale: 0.90
+  min_size: 22
+  max_size: 62
+  bold_stroke_offset: 0.65
+  # Existing system math/Unicode fallback fonts are auto-discovered across Linux, macOS, and Windows.
+  # You may add custom absolute font paths here.
+  fallback_fonts: []
+
+secondary_fonts:
+  enabled: true
+  distribution:
+    architects_daughter: 0.80
+    caveat: 0.12
+    patrick_hand: 0.08
+  fonts:
+    caveat:
+      family: Caveat
+      path: assets/fonts/Caveat-Regular.ttf
+      optical_scale: 1.20
+    patrick_hand:
+      family: Patrick Hand
+      path: assets/fonts/PatrickHand-Regular.ttf
+      optical_scale: 1.04
+
+rotation:
+  body_text: 0.45
+  headings: 0.25
+  table_text: 0.15
+  math: 0.0
+
+page:
+  width: 2480
+  height: 3508
+  dpi: 300
+  background: "#FFFFFF"
+  ink: "#000000"
+  orientation: portrait
+  margins:
+    top: 110
+    right: 110
+    bottom: 110
+    left: 110
+
+handwriting:
+  enabled: true
+  mode: natural
+  baseline_variation: 1.6
+  baseline_wave_frequency: 0.72
+  micro_jitter: 0.25
+  base_char_spacing: 0.55
+  character_spacing_variation: 0.8
+  word_spacing_variation: 1.2
+  line_position_variation: 1.1
+  line_spacing_variation: 0.7
+  size_variation: 0.035
+  width_variation: 0.025
+  rotation_variation: 0.2
+  stroke_wobble: 1.5
+  line_thickness_variation: 0.22
+  random_seed: 42
+
+rendering:
+  preserve_layout: true
+  render_tables: true
+  render_diagrams: true
+  create_debug_images: false
+  line_height_multiplier: 1.36
+  table_cell_padding_x: 18
+  table_cell_padding_y: 15
+  table_overrides_path: null
+  max_diagram_primitives: 200
+
+natural_diagram_mode:
+  enabled: true
+  seed: 101
+  node_irregularity: 0.055
+  line_wobble: 2.6
+  dash_variation: 0.28
+  stroke_variation: 0.30
+  position_jitter: 4.5
+  arrow_variation: 0.14
+  independent_concentric: true
+  outer_stroke_scale: 1.18
+  inner_stroke_scale: 0.50
+  outer_irregularity_scale: 1.40
+  inner_irregularity_scale: 1.05
+  concentric_center_jitter: 1.8
+  concentric_min_gap_px: 4.2
+  inline_edge_label_knockout: true
+
+natural_orientation:
+  enabled: true
+  seed: 202
+  char_rotation_max: 0.55
+  char_rotation_prob: 0.45
+  word_rotation_max: 0.72
+  line_rotation_max: 0.38
+  max_combined_rotation: 1.65
+  protect_math: true
+
+natural_spacing:
+  enabled: true
+  seed: 303
+  char_min_mult: 0.92
+  char_max_mult: 1.12
+  word_min_mult: 0.82
+  word_max_mult: 1.32
+  line_min_mult: 0.95
+  line_max_mult: 1.07
+  occasional_prob: 0.20
+  drift_compensation: 0.35
+  apply_to_tables: false
+
+natural_font_consistency:
+  enabled: true
+  lock_tables: true
+  lock_references: true
+  preferred_font: architects_daughter
+
+header_footer_cleanup:
+  enabled: false
+  remove_decorative_headers: false
+  remove_decorative_footers: false
+  preserve_page_numbers: true
+  remove_decorative_rules: false
+  # Leave empty to remove all running header/footer blocks when enabled,
+  # or specify case-insensitive substrings / regexes to match specific template labels.
+  header_patterns: []
+  footer_patterns: []
+
+paths:
+  output_images: tulisin_output/images
+  output_pdf: tulisin_output/pdf
+  output_debug: tulisin_output/debug

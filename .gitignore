@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test & tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local inputs & generated outputs
+output/
+tulisin_output/
+input/*.pdf
+input/*.docx
+input/*.doc
+input/*.odt
+input/*.rtf
+!examples/sample_report.pdf
+!examples/sample_document.docx
+!examples/sample_notes.md
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

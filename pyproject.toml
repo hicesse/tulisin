@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tulisin"
+version = "0.1.0"
+description = "Local deterministic document-to-handwriting renderer for PDF, DOCX, Markdown, and plain text"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+    { name = "hicesse" },
+]
+keywords = ["handwriting", "pdf", "docx", "markdown", "renderer", "cli", "deterministic"]
+dependencies = [
+    "PyMuPDF>=1.24.0",
+    "Pillow>=10.0.0",
+    "reportlab>=4.0.0",
+    "fonttools>=4.50.0",
+    "PyYAML>=6.0.1",
+    "python-docx>=1.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "numpy>=1.26.0",
+]
+
+[project.scripts]
+tulisin = "tulisin.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tulisin = ["assets/fonts/*.ttf", "assets/fonts/*.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
